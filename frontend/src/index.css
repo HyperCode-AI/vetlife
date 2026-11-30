@@ -146,3 +146,48 @@
     display: none !important;
   }
 }
+
+/* Contenção rigorosa do Preview ao Vivo do Laudo para impedir vazamento de tabelas/bordas */
+.vetlife-live-preview,
+.vetlife-live-preview * {
+  box-sizing: border-box;
+}
+
+.vetlife-live-preview .vetlife-report-root {
+  width: 100%;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.vetlife-live-preview .vetlife-report-root table {
+  width: 100% !important;
+  max-width: 100% !important;
+  table-layout: fixed !important;
+  border-collapse: collapse;
+}
+
+.vetlife-live-preview .vetlife-report-root th,
+.vetlife-live-preview .vetlife-report-root td {
+  max-width: 100%;
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  box-sizing: border-box;
+}
+
+.vetlife-live-preview .vetlife-report-root div,
+.vetlife-live-preview .vetlife-report-root p,
+.vetlife-live-preview .vetlife-report-root span,
+.vetlife-live-preview .vetlife-report-root ul,
+.vetlife-live-preview .vetlife-report-root ol,
+.vetlife-live-preview .vetlife-report-root pre {
+  max-width: 100% !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.vetlife-live-preview .vetlife-report-root img {
+  max-width: 100%;
+  height: auto;
+}

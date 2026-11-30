@@ -62,14 +62,14 @@ function estimateHelveticaWidth(text: string, fontSize: number, bold = false): n
     } else if ('fjrt()[]/\\-'.includes(ch)) {
       factor += 0.36;
     } else if ('MWmw@%'.includes(ch)) {
-      factor += 0.84;
+      factor += 0.85;
     } else if (ch >= 'A' && ch <= 'Z') {
-      factor += 0.67;
+      factor += 0.70;
     } else {
-      factor += 0.54;
+      factor += 0.56;
     }
   }
-  return factor * fontSize * (bold ? 1.06 : 1.0);
+  return factor * fontSize * (bold ? 1.08 : 1.0);
 }
 
 function wrapHelveticaText(
@@ -121,7 +121,9 @@ function wrapHelveticaText(
 
 /**
  * Divide referencias que contenham '|' ou quebras de linha para que cada parametro
- * seja renderizado em sua propria linha dentro da tabela e da secao de referencias.
+ * seja renderizado em sua propria linha dentro da tabela e da secao de referencias,
+ * preservando cabecalhos entre colchetes [...] intactos em linha propria e
+ * convertendo tabelas HTML em linhas limpas sem tags cruas.
  */
 function splitPipeReferenceLines(
   rawRef: string,
@@ -132,14 +134,24 @@ function splitPipeReferenceLines(
   const stripped = decodeHtmlEntities(
     withoutControls
       .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(td|th)>\s*<(td|th)\b[^>]*>/gi, ' - ')
       .replace(/<\/(p|div|li|tr)>/gi, '\n')
       .replace(/<[^>]+>/g, ' ')
   );
 
-  const segments = stripped
+  const normalized = stripped.replace(/\[([^\]]+)\]/g, (_match, inner: string) => {
+    const cleanedInner = inner
+      .split('|')
+      .map((part) => part.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' - ');
+    return cleanedInner ? `[${cleanedInner}]\n` : '';
+  });
+
+  const segments = normalized
     .split(/\s*\|\s*|\r?\n/)
     .map((s) => toPlainAsciiPdf(s))
-    .filter(Boolean);
+    .filter((s) => s.length > 0 && !/^[-_.:|]+$/.test(s));
 
   if (segments.length === 0) {
     return ['-'];
@@ -151,6 +163,26 @@ function splitPipeReferenceLines(
     lines.push(...wrapped);
   }
   return lines.length > 0 ? lines : ['-'];
+}
+
+function resolveResultReferenceSnapshot(res: NonNullable<Order['results']>[number]): string {
+  if (res.reference_snapshot && res.reference_snapshot.trim()) {
+    return res.reference_snapshot.trim();
+  }
+  const singleRef = (res as any).matched_reference?.reference_text_content;
+  if (typeof singleRef === 'string' && singleRef.trim()) {
+    return singleRef.trim();
+  }
+  if (Array.isArray(res.matched_references) && res.matched_references.length > 0) {
+    return res.matched_references
+      .filter((ref) => ref?.reference_text_content && ref.reference_text_content.trim())
+      .map((ref) => {
+        const rangeLabel = `${ref.species} | Sexo: ${ref.gender} | Idade: ${ref.min_age_days} a ${ref.max_age_days} dias`;
+        return `[${rangeLabel}] ${ref.reference_text_content}`;
+      })
+      .join('\n');
+  }
+  return '';
 }
 
 function formatOrderDateBr(iso?: string | null): string {
@@ -368,14 +400,10 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     const textY = y - 12.2;
     drawText('PARAMETRO ANALISADO', M_LEFT + 6, textY, 7.8, true, WHITE_FILL);
     drawText('RESULTADO OBTIDO', M_LEFT + 178, textY, 7.8, true, WHITE_FILL);
-    drawText(
-      `VALORES DE REFERENCIA (${speciesLabel})`,
-      M_LEFT + 298,
-      textY,
-      7.8,
-      true,
-      WHITE_FILL
-    );
+    const refHeader =
+      wrapHelveticaText(`VALORES DE REFERENCIA (${speciesLabel})`, CONTENT_W - 298 - 6, 7.8, true)[0] ||
+      'VALORES DE REFERENCIA';
+    drawText(refHeader, M_LEFT + 298, textY, 7.8, true, WHITE_FILL);
     y -= rowH;
   };
 
@@ -481,8 +509,32 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     drawText(`Setor: ${examSection}${releasedLabel}`, M_LEFT + 10, ty - 1, 7.3, false, TEAL_FILL);
     y -= calloutH + 8;
 
-    const entries = Object.entries(res.dynamic_content || {});
-    const fields = res.exam?.input_fields || (res as any).input_fields || [];
+    const fields = [...(res.exam?.input_fields || (res as any).input_fields || [])].sort(
+      (a: any, b: any) => (a?.display_order ?? 0) - (b?.display_order ?? 0)
+    );
+    const rawDynamic = res.dynamic_content || {};
+    const orderedEntries: Array<[string, string | number | boolean]> = [];
+    const seenKeys = new Set<string>();
+    const isNonEmpty = (v: unknown): boolean =>
+      v !== undefined && v !== null && String(v).trim() !== '';
+
+    for (const f of fields) {
+      if (f?.field_name && Object.prototype.hasOwnProperty.call(rawDynamic, f.field_name)) {
+        seenKeys.add(f.field_name);
+        const val = rawDynamic[f.field_name];
+        if (isNonEmpty(val)) {
+          orderedEntries.push([f.field_name, val]);
+        }
+      }
+    }
+    for (const [k, val] of Object.entries(rawDynamic)) {
+      if (seenKeys.has(k)) continue;
+      if (isNonEmpty(val)) {
+        orderedEntries.push([k, val]);
+      }
+    }
+    const entries = orderedEntries;
+    const resolvedRefSnapshot = resolveResultReferenceSnapshot(res);
 
     if (entries.length === 0) {
       ensureSpace(24);
@@ -506,7 +558,7 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
         const rawLabel = meta?.field_label || key;
         const unit = meta?.unit ? ` ${meta.unit}` : '';
         const valText = `${val ?? ''}${unit}`;
-        const paramRef = resolveSideBySideReference(key, rawLabel, res.reference_snapshot);
+        const paramRef = resolveSideBySideReference(key, rawLabel, resolvedRefSnapshot);
 
         const labelLines = wrapHelveticaText(rawLabel, c1W - 12, 7.8, true);
         const valLines = wrapHelveticaText(valText, c2W - 12, 8.0, true);
@@ -557,9 +609,9 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     }
 
     // Reference Snapshot Section with '|' split onto separate lines (paginated cleanly)
-    if (res.reference_snapshot && res.reference_snapshot.trim()) {
+    if (resolvedRefSnapshot) {
       const refSectionLines = splitPipeReferenceLines(
-        res.reference_snapshot,
+        resolvedRefSnapshot,
         CONTENT_W - 18,
         7.3
       );
@@ -630,10 +682,28 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     y -= 8;
   });
 
-  // Clinical / lab observations if present
+  // Clinical / lab observations if present (order-level and per-exam notes)
+  const collectedNotes: string[] = [];
   if (order.notes && toPlainAsciiPdf(order.notes).length > 0) {
-    const obsLines = wrapHelveticaText(order.notes, CONTENT_W - 18, 7.6, false);
-    const obsH = obsLines.length * 10.4 + 20;
+    collectedNotes.push(order.notes.trim());
+  }
+  for (const res of resultsToInclude) {
+    const resNotes = (res as any).notes;
+    if (typeof resNotes === 'string' && toPlainAsciiPdf(resNotes).length > 0) {
+      const examTitle = res.exam?.name || (res as any).exam_name || 'Exame';
+      const noteLine = `${examTitle}: ${resNotes.trim()}`;
+      if (!collectedNotes.includes(noteLine) && !collectedNotes.includes(resNotes.trim())) {
+        collectedNotes.push(noteLine);
+      }
+    }
+  }
+
+  if (collectedNotes.length > 0) {
+    const obsLines = collectedNotes.flatMap((note) =>
+      splitPipeReferenceLines(note, CONTENT_W - 18, 7.6)
+    );
+    const obsLineStep = 10.4;
+    const obsH = obsLines.length * obsLineStep + 20;
     ensureSpace(obsH + 8);
     drawRectFill(M_LEFT, y - obsH, CONTENT_W, obsH, SOFT_TINT_FILL);
     drawRectStroke(M_LEFT, y - obsH, CONTENT_W, obsH, BORDER_STROKE, 0.5);
@@ -642,7 +712,7 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     let oy = y - 23;
     for (const ol of obsLines) {
       drawText(ol, M_LEFT + 8, oy, 7.6, false, TEXT_DARK);
-      oy -= 10.4;
+      oy -= obsLineStep;
     }
     y -= obsH + 12;
   }

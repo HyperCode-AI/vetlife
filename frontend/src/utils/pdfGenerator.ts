@@ -13,6 +13,16 @@ const DEFAULT_FALLBACK_TEMPLATE: ReportTemplate = {
 };
 
 const REPORT_SCOPED_CSS = `
+  .vetlife-report-root,
+  .vetlife-report-root * {
+    box-sizing: border-box !important;
+    max-width: 100% !important;
+  }
+  .vetlife-report-root {
+    width: 100% !important;
+    overflow-wrap: break-word;
+    word-wrap: break-word;
+  }
   .vetlife-report-root h1,
   .vetlife-report-root h2,
   .vetlife-report-root h3,
@@ -30,9 +40,22 @@ const REPORT_SCOPED_CSS = `
     margin-bottom: 6px;
   }
   .vetlife-report-root table {
+    width: 100% !important;
+    max-width: 100% !important;
     margin-top: 8px;
     margin-bottom: 10px;
     border-collapse: collapse;
+    table-layout: fixed;
+  }
+  .vetlife-report-root th,
+  .vetlife-report-root td {
+    overflow-wrap: anywhere;
+    word-wrap: break-word;
+    word-break: break-word;
+  }
+  .vetlife-report-root img {
+    max-width: 100% !important;
+    height: auto;
   }
   .vetlife-report-root input,
   .vetlife-report-root textarea,
@@ -41,6 +64,81 @@ const REPORT_SCOPED_CSS = `
     display: none !important;
   }
 `;
+
+/**
+ * Normalizes order results before rendering HTML/PDF so that:
+ * - auto-matched references (reference_snapshot / matched_reference / matched_references) are always populated
+ * - empty/blank dynamic_content entries are omitted (preserving 0 and false)
+ * - dynamic_content keys follow each exam's configured input_fields display_order
+ */
+function normalizeOrderForPdf(order: Order): Order {
+  const normalizedResults = (order.results || []).map((res) => {
+    const fields = [...(res.input_fields || res.exam?.input_fields || [])].sort(
+      (a, b) => (a.display_order ?? 0) - (b.display_order ?? 0)
+    );
+
+    const rawContent = res.dynamic_content || {};
+    const orderedContent: Record<string, string | number | boolean> = {};
+    const seenKeys = new Set<string>();
+
+    const isNonEmpty = (val: unknown): boolean =>
+      val !== undefined && val !== null && String(val).trim() !== '';
+
+    for (const f of fields) {
+      if (Object.prototype.hasOwnProperty.call(rawContent, f.field_name)) {
+        const val = rawContent[f.field_name];
+        seenKeys.add(f.field_name);
+        if (isNonEmpty(val)) {
+          orderedContent[f.field_name] = val;
+        }
+      }
+    }
+
+    for (const [k, val] of Object.entries(rawContent)) {
+      if (seenKeys.has(k)) continue;
+      if (isNonEmpty(val)) {
+        orderedContent[k] = val;
+      }
+    }
+
+    const matchedRefsList = (res as any).matched_references as
+      | Array<{
+          species?: string;
+          gender?: string;
+          min_age_days?: number;
+          max_age_days?: number;
+          reference_text_content?: string;
+        }>
+      | undefined;
+
+    const resolvedRefSnapshot =
+      (res.reference_snapshot && res.reference_snapshot.trim()) ||
+      (res.matched_reference?.reference_text_content &&
+        res.matched_reference.reference_text_content.trim()) ||
+      (Array.isArray(matchedRefsList) && matchedRefsList.length > 0
+        ? matchedRefsList
+            .filter((ref) => ref?.reference_text_content?.trim())
+            .map((ref) => {
+              const rangeLabel = `${ref.species || 'Geral'} | Sexo: ${ref.gender || 'Ambos'} | Idade: ${
+                ref.min_age_days ?? 0
+              } a ${ref.max_age_days ?? 9125} dias`;
+              return `[${rangeLabel}] ${ref.reference_text_content}`;
+            })
+            .join('\n')
+        : '');
+
+    return {
+      ...res,
+      dynamic_content: orderedContent,
+      reference_snapshot: resolvedRefSnapshot || res.reference_snapshot,
+    };
+  });
+
+  return {
+    ...order,
+    results: normalizedResults,
+  };
+}
 
 /**
  * Live DOM cleanup pass before html2canvas / print to guarantee zero form inputs,
@@ -131,9 +229,10 @@ function cleanupRenderedReportDom(root: HTMLElement): void {
     }
   }
 
-  // 5. Reset any negative marginTop / marginBottom and strip excessive min-height so nothing overlaps
+  // 5. Reset negative margins, excessive min-height/min-width, nowrap, and fixed widths that overflow A4
   const allElements = Array.from(root.querySelectorAll<HTMLElement>('*'));
   for (const el of allElements) {
+    const tag = el.tagName.toLowerCase();
     const mt = parseFloat(el.style.marginTop || '');
     if (!Number.isNaN(mt) && mt < 0) {
       el.style.marginTop = '0px';
@@ -142,8 +241,37 @@ function cleanupRenderedReportDom(root: HTMLElement): void {
     if (!Number.isNaN(mb) && mb < 0) {
       el.style.marginBottom = '0px';
     }
-    if (el.tagName.toLowerCase() !== 'img' && el.style.minHeight) {
-      el.style.minHeight = '';
+    if (tag !== 'img') {
+      if (el.style.minHeight) {
+        el.style.minHeight = '';
+      }
+      if (el.style.minWidth) {
+        el.style.minWidth = '';
+      }
+    }
+    if (el.style.whiteSpace === 'nowrap') {
+      el.style.whiteSpace = 'normal';
+    }
+    if (tag === 'table') {
+      el.removeAttribute('width');
+      el.style.width = '100%';
+      el.style.maxWidth = '100%';
+    } else if (tag === 'td' || tag === 'th' || tag === 'col') {
+      const attrW = el.getAttribute('width');
+      if (attrW && !attrW.includes('%')) {
+        el.removeAttribute('width');
+      }
+      if (el.style.width && /px$/i.test(el.style.width.trim())) {
+        const pxVal = parseFloat(el.style.width);
+        if (!Number.isNaN(pxVal) && pxVal > 300) {
+          el.style.width = '';
+        }
+      }
+    } else if (tag !== 'img' && el.style.width && /px$/i.test(el.style.width.trim())) {
+      const pxVal = parseFloat(el.style.width);
+      if (!Number.isNaN(pxVal) && pxVal > 700) {
+        el.style.width = '100%';
+      }
     }
   }
 }
@@ -244,8 +372,9 @@ export async function generateOrderPdfBlob(
   order: Order,
   customTemplate?: ReportTemplate
 ): Promise<{ blob: Blob; base64: string; filename: string }> {
-  const resolvedTemplate = customTemplate || order.template || DEFAULT_FALLBACK_TEMPLATE;
-  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, order);
+  const normalizedOrder = normalizeOrderForPdf(order);
+  const resolvedTemplate = customTemplate || normalizedOrder.template || DEFAULT_FALLBACK_TEMPLATE;
+  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, normalizedOrder);
 
   const container = document.createElement('div');
   container.style.position = 'fixed';
@@ -254,6 +383,7 @@ export async function generateOrderPdfBlob(
   container.style.width = '794px';
   container.style.padding = '28px 34px';
   container.style.boxSizing = 'border-box';
+  container.style.overflowX = 'hidden';
   container.style.background = '#ffffff';
   container.style.fontFamily = 'Arial, Helvetica, sans-serif';
   container.style.color = '#0f172a';
@@ -261,11 +391,11 @@ export async function generateOrderPdfBlob(
 
   container.innerHTML = `
     <style>${REPORT_SCOPED_CSS}</style>
-    <div style="position:relative;width:100%;background:#ffffff;">
+    <div style="position:relative;width:100%;max-width:100%;overflow-x:hidden;background:#ffffff;">
       <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:0;opacity:0.045;">
         <img src="/images/vetlife-logo.jpg" alt="" style="width:340px;height:auto;object-fit:contain;" />
       </div>
-      <div class="vetlife-report-root" style="position:relative;z-index:1;">
+      <div class="vetlife-report-root" style="position:relative;z-index:1;width:100%;max-width:100%;">
         ${renderedHtml}
       </div>
     </div>
@@ -283,6 +413,8 @@ export async function generateOrderPdfBlob(
 
     const canvas = await html2canvas(container, {
       scale: 2,
+      width: 794,
+      windowWidth: 794,
       useCORS: true,
       backgroundColor: '#ffffff',
       logging: false,
@@ -416,8 +548,9 @@ export async function downloadOrderPdf(
  * Opens a formatted A4 print preview window rendering ONLY the active HTML template (1:1 parity).
  */
 export function printFormattedReportWindow(order: Order, customTemplate?: ReportTemplate): void {
-  const resolvedTemplate = customTemplate || order.template || DEFAULT_FALLBACK_TEMPLATE;
-  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, order);
+  const normalizedOrder = normalizeOrderForPdf(order);
+  const resolvedTemplate = customTemplate || normalizedOrder.template || DEFAULT_FALLBACK_TEMPLATE;
+  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, normalizedOrder);
   const win = window.open('', '_blank', 'width=940,height=780');
   if (!win) {
     void downloadOrderPdf(order, resolvedTemplate);

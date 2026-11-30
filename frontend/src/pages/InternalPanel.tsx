@@ -59,12 +59,14 @@ import {
 import {
   api,
   calculatePatientAgeDays,
+  decodeHtmlEntities,
   DEFAULT_MERGED_REPORT_TEMPLATE,
   formatAgeLabel,
   formatReferenceLinesHtml,
   parseTubeTypeToLabelTemplates,
   renderReportHtmlWithDynamicTags,
   resolveReferenceForPatient,
+  resolveSideBySideReference,
 } from '../services/api';
 import { RichHtmlEditor } from '../components/RichHtmlEditor';
 import {
@@ -256,6 +258,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [selectedOrderId, setSelectedOrderId] = useState<string>('ord-03');
   const [selectedResultId, setSelectedResultId] = useState<string>('');
   const [dynamicValues, setDynamicValues] = useState<Record<string, any>>({});
+  const [customParamName, setCustomParamName] = useState('');
+  const [customParamValue, setCustomParamValue] = useState('');
   const [attachments, setAttachments] = useState<ExamAttachment[]>([]);
   const [newAttachmentName, setNewAttachmentName] = useState('');
   const [newAttachmentUrl, setNewAttachmentUrl] = useState('');
@@ -700,18 +704,85 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     return templates.find((t) => t.is_default) || templates[0];
   };
 
+  const sanitizeDynamicContent = (raw?: Record<string, any>): Record<string, any> => {
+    const out: Record<string, any> = {};
+    Object.entries(raw || {}).forEach(([key, val]) => {
+      if (val === undefined || val === null) return;
+      if (typeof val === 'string' && val.trim() === '') return;
+      out[key] = val;
+    });
+    return out;
+  };
+
+  const hydrateOrderForReport = (
+    ord: Order,
+    liveEdit?: {
+      resultId?: string;
+      dynamicValues?: Record<string, any>;
+      attachments?: ExamAttachment[];
+    }
+  ): Order => {
+    const species = ord.patient?.species || 'Canino';
+    const gender = ord.patient?.gender || 'M';
+    const ageDays = calculatePatientAgeDays(ord.patient?.birth_date, ord.patient?.age_days);
+
+    return {
+      ...ord,
+      results: (ord.results || []).map((r) => {
+        const examMeta = exams.find((e) => e.id === r.exam_id) || r.exam;
+        const resolvedFieldsRaw =
+          examMeta?.input_fields && examMeta.input_fields.length > 0
+            ? examMeta.input_fields
+            : r.input_fields && r.input_fields.length > 0
+              ? r.input_fields
+              : r.exam?.input_fields || [];
+        const resolvedFields = [...resolvedFieldsRaw].sort(
+          (a, b) => (a.display_order ?? 999) - (b.display_order ?? 999)
+        );
+        const matchedRef = resolveReferenceForPatient(
+          references,
+          r.exam_id,
+          species,
+          gender,
+          ageDays
+        );
+        const resolvedRefSnapshot =
+          matchedRef?.reference_text_content || r.reference_snapshot;
+        const isLiveTarget = Boolean(liveEdit?.resultId && r.id === liveEdit.resultId);
+        const rawDynamic = isLiveTarget
+          ? liveEdit?.dynamicValues || {}
+          : r.dynamic_content || {};
+
+        return {
+          ...r,
+          exam: examMeta || r.exam,
+          exam_code: r.exam_code || examMeta?.code,
+          exam_name: r.exam_name || examMeta?.name,
+          section: r.section || examMeta?.section,
+          input_fields: resolvedFields,
+          matched_reference: matchedRef || r.matched_reference || null,
+          reference_snapshot: resolvedRefSnapshot,
+          dynamic_content: sanitizeDynamicContent(rawDynamic),
+          attachments: isLiveTarget ? liveEdit?.attachments || [] : r.attachments,
+        };
+      }),
+    };
+  };
+
   const handleDownloadOrderPdf = async (ord: Order, overrideTemplate?: ReportTemplate) => {
     try {
-      await downloadOrderPdf(ord, overrideTemplate || getActiveReportTemplate(ord));
+      const hydrated = hydrateOrderForReport(ord);
+      await downloadOrderPdf(hydrated, overrideTemplate || getActiveReportTemplate(hydrated));
     } catch {
       showToast('Não foi possível gerar o PDF do laudo no momento.');
     }
   };
 
   const publishOrderForSharing = async (ord: Order) => {
+    const hydrated = hydrateOrderForReport(ord);
     let pdfBase64: string | undefined;
     try {
-      const { base64 } = await generateOrderPdfBlob(ord, getActiveReportTemplate(ord));
+      const { base64 } = await generateOrderPdfBlob(hydrated, getActiveReportTemplate(hydrated));
       pdfBase64 = base64;
     } catch {
       pdfBase64 = undefined;
@@ -1194,6 +1265,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
   const handleSelectResultItem = (resId: string) => {
     setSelectedResultId(resId);
+    setCustomParamName('');
+    setCustomParamValue('');
     const item = currentOrder?.results?.find((r) => r.id === resId);
     if (item) {
       setDynamicValues(item.dynamic_content || {});
@@ -1455,44 +1528,49 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const currentResultItem = currentOrder?.results?.find((r) => r.id === selectedResultId);
   const currentExamMeta =
     exams.find((e) => e.id === currentResultItem?.exam_id) || currentResultItem?.exam;
-  const dynamicFieldsToRender: ExamInputField[] =
-    (currentExamMeta?.input_fields && currentExamMeta.input_fields.length > 0
+  const dynamicFieldsToRender: ExamInputField[] = [
+    ...((currentExamMeta?.input_fields && currentExamMeta.input_fields.length > 0
       ? currentExamMeta.input_fields
-      : currentResultItem?.input_fields) || [];
+      : currentResultItem?.input_fields && currentResultItem.input_fields.length > 0
+        ? currentResultItem.input_fields
+        : currentResultItem?.exam?.input_fields) || []),
+  ].sort((a, b) => (a.display_order ?? 999) - (b.display_order ?? 999));
 
-  const matchedRefForCurrentResult = currentOrder
-    ? resolveReferenceForPatient(
-      references,
-      currentResultItem?.exam_id || 'exam-hemo-01',
-      currentOrder.patient?.species || 'Canino',
-      currentOrder.patient?.gender || 'M',
-      calculatePatientAgeDays(currentOrder.patient?.birth_date, currentOrder.patient?.age_days)
-    )
-    : null;
+  const matchedRefForCurrentResult =
+    currentOrder && currentResultItem?.exam_id
+      ? resolveReferenceForPatient(
+          references,
+          currentResultItem.exam_id,
+          currentOrder.patient?.species || 'Canino',
+          currentOrder.patient?.gender || 'M',
+          calculatePatientAgeDays(currentOrder.patient?.birth_date, currentOrder.patient?.age_days)
+        )
+      : null;
 
   const handleSaveResultDraft = async () => {
     if (!currentOrder || !currentResultItem) return;
     await api.saveExamResult(currentOrder.id, currentResultItem.id, {
-      dynamic_content: dynamicValues,
+      dynamic_content: sanitizeDynamicContent(dynamicValues),
       attachments,
       reference_snapshot:
         matchedRefForCurrentResult?.reference_text_content ||
         currentResultItem.reference_snapshot,
     });
     await loadAllData();
-    showToast(`Parâmetros de ${currentResultItem.exam_code} salvos com sucesso!`);
+    showToast(`Parâmetros de ${currentResultItem.exam_code || currentExamMeta?.code || 'exame'} salvos com sucesso!`);
   };
 
   const handleReleaseReport = async (options?: { advanceToNext?: boolean }) => {
     if (!currentOrder) return;
     const currentId = currentResultItem?.id;
+    const cleanedDynamicValues = sanitizeDynamicContent(dynamicValues);
     const resolvedRefSnapshot =
       matchedRefForCurrentResult?.reference_text_content ||
       currentResultItem?.reference_snapshot;
 
     if (currentResultItem) {
       await api.saveExamResult(currentOrder.id, currentResultItem.id, {
-        dynamic_content: dynamicValues,
+        dynamic_content: cleanedDynamicValues,
         attachments,
         reference_snapshot: resolvedRefSnapshot,
       });
@@ -1502,19 +1580,28 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       templates.find((t) => t.id === selectedTemplateId) ||
       getActiveReportTemplate(currentOrder);
 
+    const hydratedSnapshot = hydrateOrderForReport(
+      {
+        ...currentOrder,
+        released_at: currentOrder.released_at || new Date().toISOString(),
+        template: activeTemplate || currentOrder.template,
+      },
+      {
+        resultId: currentId,
+        dynamicValues: cleanedDynamicValues,
+        attachments,
+      }
+    );
+
     const orderSnapshotForPdf: Order = {
-      ...currentOrder,
-      released_at: currentOrder.released_at || new Date().toISOString(),
-      template: activeTemplate || currentOrder.template,
-      results: (currentOrder.results || []).map((r) =>
+      ...hydratedSnapshot,
+      results: (hydratedSnapshot.results || []).map((r) =>
         r.id === currentId
           ? {
-            ...r,
-            dynamic_content: dynamicValues,
-            attachments,
-            reference_snapshot: resolvedRefSnapshot,
-            released_at: r.released_at || new Date().toISOString(),
-          }
+              ...r,
+              reference_snapshot: resolvedRefSnapshot || r.reference_snapshot,
+              released_at: r.released_at || new Date().toISOString(),
+            }
           : r
       ),
     };
@@ -5097,7 +5184,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
       {activeTab === 'launch' && launchSubView === 'editor' && currentOrder && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
-          <div className="lg:col-span-6 bg-white rounded-[24px] p-4 sm:p-5 space-y-4">
+          <div className="lg:col-span-6 min-w-0 overflow-hidden bg-white rounded-[24px] p-4 sm:p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <button
@@ -5200,102 +5287,320 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
               );
             })()}
 
-            <div className="p-3.5 rounded-2xl bg-[#f5f5f7] space-y-1 text-[11px]">
-              <div className="font-semibold text-[#1d1d1f] flex items-start sm:items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-[#0071e3] shrink-0 mt-0.5 sm:mt-0" />
-                <span>
-                  Valor de Referência Cruzado Automaticamente ({currentOrder.patient?.species}, Sexo{' '}
-                  {currentOrder.patient?.gender}, Idade:{' '}
-                  {formatAgeLabel(currentOrder.patient?.age_days, currentOrder.patient?.birth_date)}):
-                </span>
-              </div>
-              <div
-                className="text-[#707070] leading-snug break-words"
-                dangerouslySetInnerHTML={{
-                  __html: formatReferenceLinesHtml(
-                    matchedRefForCurrentResult?.reference_text_content ||
-                      currentResultItem?.reference_snapshot ||
-                      'Referência clínica padrão para a espécie e faixa etária.'
-                  ),
-                }}
-              />
-            </div>
+            {(() => {
+              const effectiveRefRaw =
+                matchedRefForCurrentResult?.reference_text_content ||
+                currentResultItem?.reference_snapshot ||
+                '';
+              const isRichHtmlRef = /<[a-z][\s\S]*>/i.test(effectiveRefRaw);
+              const plainRefSummary = !isRichHtmlRef
+                ? decodeHtmlEntities(effectiveRefRaw).replace(/\s+/g, ' ').trim()
+                : '';
 
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#86868b]">
-                  Parâmetros de Entrada de [
-                  {currentResultItem?.exam_code ||
-                    exams.find((e) => e.id === currentResultItem?.exam_id)?.code ||
-                    currentResultItem?.exam_name ||
-                    'Exame'}
-                  ]:
-                </h3>
-                <span className="text-[11px] text-[#86868b] shrink-0">
-                  {dynamicFieldsToRender.length} parâmetro(s)
-                </span>
-              </div>
+              return (
+                <div className="p-3.5 rounded-2xl bg-[#f5f5f7] border border-[#e8e8ed] space-y-1.5 text-[11px] overflow-hidden">
+                  <div className="font-semibold text-[#1d1d1f] flex items-start sm:items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#0071e3] shrink-0 mt-0.5 sm:mt-0" />
+                    <span className="min-w-0 break-words">
+                      Valor de Referência Cruzado Automaticamente ({currentOrder.patient?.species}, Sexo{' '}
+                      {currentOrder.patient?.gender}, Idade:{' '}
+                      {formatAgeLabel(currentOrder.patient?.age_days, currentOrder.patient?.birth_date)})
+                    </span>
+                  </div>
+                  {isRichHtmlRef ? (
+                    <p className="text-[#5b6675] leading-snug break-words">
+                      Tabela/layout de referência formatado vinculado automaticamente para este perfil —
+                      exibido integralmente no <strong>Preview ao Vivo</strong> e no <strong>PDF</strong>.
+                    </p>
+                  ) : plainRefSummary ? (
+                    <p className="text-[#5b6675] leading-snug break-words line-clamp-3">
+                      {plainRefSummary}
+                    </p>
+                  ) : (
+                    <p className="text-[#707070] leading-snug">
+                      Referência clínica padrão para a espécie e faixa etária (aplicada no Preview ao Vivo e no PDF).
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
 
-              <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {dynamicFieldsToRender.map((fld) => {
-                  const val = dynamicValues[fld.field_name] ?? '';
-                  return (
-                    <div
-                      key={fld.id || fld.field_name}
-                      className={fld.field_type === 'text' ? 'col-span-1 xs:col-span-2 sm:col-span-3' : ''}
-                    >
-                      <label className="block text-[11px] font-semibold text-[#5b6675] mb-1 truncate" title={fld.field_label || fld.field_name}>
-                        {fld.field_label || fld.field_name}{' '}
-                        {fld.unit && <span className="text-[#1d1d1f] font-mono font-normal">({fld.unit})</span>}
-                        {fld.is_required && <span className="text-[#0071e3] ml-0.5">*</span>}
-                      </label>
+            {(() => {
+              const effectiveRefRaw =
+                matchedRefForCurrentResult?.reference_text_content ||
+                currentResultItem?.reference_snapshot ||
+                '';
+              const configuredFieldNames = new Set(dynamicFieldsToRender.map((f) => f.field_name));
+              const extraDynamicKeys = Object.keys(dynamicValues).filter(
+                (k) => !configuredFieldNames.has(k)
+              );
 
-                      {fld.field_type === 'select' ? (
-                        <select
-                          value={val}
-                          onChange={(e) =>
-                            setDynamicValues({ ...dynamicValues, [fld.field_name]: e.target.value })
-                          }
-                          className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
-                        >
-                          <option value="">Selecione...</option>
-                          {(fld.options || []).map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
-                      ) : fld.field_type === 'number' ? (
-                        <input
-                          type="number"
-                          step="any"
-                          value={val}
-                          onChange={(e) =>
-                            setDynamicValues({
-                              ...dynamicValues,
-                              [fld.field_name]:
-                                e.target.value === '' ? '' : Number(e.target.value),
-                            })
-                          }
-                          placeholder={fld.unit ? `Ex: ${fld.unit}` : 'Valor'}
-                          className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] font-mono text-[13px] font-semibold text-[#1d1d1f]"
-                        />
-                      ) : (
-                        <input
-                          type="text"
-                          value={val}
-                          onChange={(e) =>
-                            setDynamicValues({ ...dynamicValues, [fld.field_name]: e.target.value })
-                          }
-                          placeholder="Descreva o achado laboratorial..."
-                          className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] text-[13px] text-[#1d1d1f]"
-                        />
+              const handleAddCustomParam = () => {
+                const name = customParamName.trim();
+                if (!name) return;
+                setDynamicValues({
+                  ...dynamicValues,
+                  [name]: customParamValue,
+                });
+                setCustomParamName('');
+                setCustomParamValue('');
+              };
+
+              const handleRemoveExtraParam = (keyToRemove: string) => {
+                const next = { ...dynamicValues };
+                delete next[keyToRemove];
+                setDynamicValues(next);
+              };
+
+              return (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#86868b]">
+                      Parâmetros de Entrada de [
+                      {currentResultItem?.exam_code ||
+                        exams.find((e) => e.id === currentResultItem?.exam_id)?.code ||
+                        currentResultItem?.exam_name ||
+                        'Exame'}
+                      ]:
+                    </h3>
+                    <span className="text-[11px] text-[#86868b] shrink-0">
+                      {dynamicFieldsToRender.length > 0
+                        ? `${dynamicFieldsToRender.length} parâmetro(s) configurado(s)`
+                        : `${extraDynamicKeys.length} parâmetro(s) livre(s)`}
+                    </span>
+                  </div>
+
+                  {dynamicFieldsToRender.length > 0 ? (
+                    <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {dynamicFieldsToRender.map((fld) => {
+                        const val = dynamicValues[fld.field_name] ?? '';
+                        const isWideField =
+                          fld.field_type === 'text' || fld.field_type === 'textarea';
+                        const rawSideRef = effectiveRefRaw
+                          ? resolveSideBySideReference(
+                              fld.field_name,
+                              fld.field_label || fld.field_name,
+                              effectiveRefRaw
+                            )
+                          : '';
+                        const conciseRefHint =
+                          rawSideRef &&
+                          rawSideRef !== '—' &&
+                          !rawSideRef.includes('|') &&
+                          rawSideRef.length <= 72
+                            ? rawSideRef
+                            : '';
+
+                        return (
+                          <div
+                            key={fld.id || fld.field_name}
+                            className={`min-w-0 ${
+                              isWideField ? 'col-span-1 xs:col-span-2 sm:col-span-3' : ''
+                            }`}
+                          >
+                            <label
+                              className="block text-[11px] font-semibold text-[#5b6675] mb-1 truncate"
+                              title={fld.field_label || fld.field_name}
+                            >
+                              {fld.field_label || fld.field_name}{' '}
+                              {fld.unit && (
+                                <span className="text-[#1d1d1f] font-mono font-normal">
+                                  ({fld.unit})
+                                </span>
+                              )}
+                              {fld.is_required && <span className="text-[#0071e3] ml-0.5">*</span>}
+                            </label>
+
+                            {fld.field_type === 'select' ? (
+                              <select
+                                value={val}
+                                onChange={(e) =>
+                                  setDynamicValues({
+                                    ...dynamicValues,
+                                    [fld.field_name]: e.target.value,
+                                  })
+                                }
+                                className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[12px] text-[#1d1d1f] transition"
+                              >
+                                <option value="">Selecione...</option>
+                                {(fld.options || []).map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : fld.field_type === 'number' ? (
+                              <input
+                                type="number"
+                                step="any"
+                                value={val}
+                                onChange={(e) =>
+                                  setDynamicValues({
+                                    ...dynamicValues,
+                                    [fld.field_name]: e.target.value,
+                                  })
+                                }
+                                placeholder={fld.unit ? `Ex: ${fld.unit}` : 'Valor'}
+                                className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none font-mono text-[13px] font-semibold text-[#1d1d1f] transition"
+                              />
+                            ) : fld.field_type === 'textarea' ? (
+                              <textarea
+                                rows={3}
+                                value={val}
+                                onChange={(e) =>
+                                  setDynamicValues({
+                                    ...dynamicValues,
+                                    [fld.field_name]: e.target.value,
+                                  })
+                                }
+                                placeholder="Descreva os achados laboratoriais..."
+                                className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
+                              />
+                            ) : (
+                              <input
+                                type="text"
+                                value={val}
+                                onChange={(e) =>
+                                  setDynamicValues({
+                                    ...dynamicValues,
+                                    [fld.field_name]: e.target.value,
+                                  })
+                                }
+                                placeholder="Descreva o achado laboratorial..."
+                                className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
+                              />
+                            )}
+                            {conciseRefHint && (
+                              <p
+                                className="mt-1 text-[10px] text-[#707070] truncate"
+                                title={`Referência: ${conciseRefHint}`}
+                              >
+                                Ref: {conciseRefHint}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <p className="text-[11px] text-[#5b6675] bg-[#f5f8fc] border border-[#0071e3]/15 rounded-xl px-3 py-2">
+                        Este exame não possui campos estruturados cadastrados. Digite o resultado abaixo ou adicione parâmetros livres:
+                      </p>
+
+                      {(extraDynamicKeys.filter((k) => k !== 'Resultado').length === 0 ||
+                        Object.prototype.hasOwnProperty.call(dynamicValues, 'Resultado')) && (
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#5b6675] mb-1">
+                            Resultado do Exame
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={dynamicValues['Resultado'] ?? ''}
+                            onChange={(e) =>
+                              setDynamicValues({
+                                ...dynamicValues,
+                                Resultado: e.target.value,
+                              })
+                            }
+                            placeholder="Digite o resultado ou achado técnico do exame..."
+                            className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
+                          />
+                        </div>
                       )}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
+                  )}
+
+                  {(dynamicFieldsToRender.length > 0
+                    ? extraDynamicKeys
+                    : extraDynamicKeys.filter((k) => k !== 'Resultado')
+                  ).length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      {dynamicFieldsToRender.length > 0 && (
+                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#86868b]">
+                          Parâmetros Adicionais
+                        </div>
+                      )}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {(dynamicFieldsToRender.length > 0
+                          ? extraDynamicKeys
+                          : extraDynamicKeys.filter((k) => k !== 'Resultado')
+                        ).map((extraKey) => (
+                          <div key={extraKey} className="min-w-0">
+                            <div className="flex items-center justify-between gap-1 mb-1">
+                              <label
+                                className="block text-[11px] font-semibold text-[#5b6675] truncate"
+                                title={extraKey}
+                              >
+                                {extraKey}
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveExtraParam(extraKey)}
+                                className="text-[10px] text-[#86868b] hover:text-rose-600 cursor-pointer shrink-0"
+                                title="Remover parâmetro"
+                              >
+                                Remover
+                              </button>
+                            </div>
+                            <input
+                              type="text"
+                              value={dynamicValues[extraKey] ?? ''}
+                              onChange={(e) =>
+                                setDynamicValues({
+                                  ...dynamicValues,
+                                  [extraKey]: e.target.value,
+                                })
+                              }
+                              placeholder="Digite o valor..."
+                              className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {dynamicFieldsToRender.length === 0 && (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={customParamName}
+                        onChange={(e) => setCustomParamName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddCustomParam();
+                          }
+                        }}
+                        placeholder="Nome do parâmetro (ex: Creatinina)"
+                        className="flex-1 h-9 px-3 rounded-xl bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
+                      />
+                      <input
+                        type="text"
+                        value={customParamValue}
+                        onChange={(e) => setCustomParamValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddCustomParam();
+                          }
+                        }}
+                        placeholder="Valor (ex: 1,2 mg/dL)"
+                        className="flex-1 h-9 px-3 rounded-xl bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddCustomParam}
+                        className="h-9 px-3.5 rounded-xl bg-[#1d1d1f] hover:bg-[#333336] text-white text-[12px] font-semibold cursor-pointer shrink-0 transition"
+                      >
+                        + Parâmetro
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="pt-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5437,7 +5742,11 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                         type="button"
                         onClick={() =>
                           void handleDownloadOrderPdf(
-                            currentOrder,
+                            hydrateOrderForReport(currentOrder, {
+                              resultId: currentResultItem?.id,
+                              dynamicValues,
+                              attachments,
+                            }),
                             templates.find((t) => t.id === selectedTemplateId) ||
                               getActiveReportTemplate(currentOrder)
                           )
@@ -5497,20 +5806,17 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
               </div>
             </div>
 
-            <div className="bg-[#f8fafc] border border-slate-200 p-3 sm:p-5 rounded-[20px] sm:rounded-[22px] overflow-x-auto max-h-[540px] overflow-y-auto">
+            <div className="bg-[#f8fafc] border border-slate-200 p-3 sm:p-4 rounded-[20px] sm:rounded-[22px] max-h-[640px] overflow-y-auto overflow-x-hidden">
               <div
-                className="bg-white rounded-2xl p-3.5 sm:p-5 shadow-sm border border-slate-100 text-[12px] sm:text-[13px] min-w-[260px]"
+                className="vetlife-live-preview w-full max-w-full overflow-hidden box-border bg-white rounded-2xl p-3.5 sm:p-5 shadow-sm border border-slate-100 text-[12px] sm:text-[13px]"
                 dangerouslySetInnerHTML={{
                   __html: renderReportHtmlWithDynamicTags(
                     templates.find((t) => t.id === selectedTemplateId) || templates[0],
-                    {
-                      ...currentOrder,
-                      results: (currentOrder.results || []).map((r) =>
-                        r.id === currentResultItem?.id
-                          ? { ...r, dynamic_content: dynamicValues, attachments }
-                          : r
-                      ),
-                    }
+                    hydrateOrderForReport(currentOrder, {
+                      resultId: currentResultItem?.id,
+                      dynamicValues,
+                      attachments,
+                    })
                   ),
                 }}
               />
