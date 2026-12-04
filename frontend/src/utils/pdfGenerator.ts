@@ -5,6 +5,7 @@ import {
   DEFAULT_MERGED_REPORT_TEMPLATE,
   renderReportHtmlWithDynamicTags,
 } from '../services/api';
+import { Signature } from '../services/signaturesApi';
 
 const DEFAULT_FALLBACK_TEMPLATE: ReportTemplate = {
   id: 'default',
@@ -130,6 +131,7 @@ function normalizeOrderForPdf(order: Order): Order {
     return {
       ...res,
       dynamic_content: orderedContent,
+      rich_report_html: res.rich_report_html ?? rawContent.__rich_report_html__ ?? null,
       reference_snapshot: resolvedRefSnapshot || res.reference_snapshot,
     };
   });
@@ -370,11 +372,12 @@ async function waitForImagesLoaded(container: HTMLElement, timeoutMs = 3500): Pr
  */
 export async function generateOrderPdfBlob(
   order: Order,
-  customTemplate?: ReportTemplate
+  customTemplate?: ReportTemplate,
+  signatures?: Signature[]
 ): Promise<{ blob: Blob; base64: string; filename: string }> {
   const normalizedOrder = normalizeOrderForPdf(order);
   const resolvedTemplate = customTemplate || normalizedOrder.template || DEFAULT_FALLBACK_TEMPLATE;
-  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, normalizedOrder);
+  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, normalizedOrder, signatures);
 
   const container = document.createElement('div');
   container.style.position = 'fixed';
@@ -526,10 +529,11 @@ export async function generateOrderPdfBlob(
  */
 export async function downloadOrderPdf(
   order: Order,
-  customTemplate?: ReportTemplate
+  customTemplate?: ReportTemplate,
+  signatures?: Signature[]
 ): Promise<void> {
   try {
-    const { blob, filename } = await generateOrderPdfBlob(order, customTemplate);
+    const { blob, filename } = await generateOrderPdfBlob(order, customTemplate, signatures);
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -540,20 +544,24 @@ export async function downloadOrderPdf(
     setTimeout(() => URL.revokeObjectURL(url), 3000);
   } catch (err) {
     console.error('[VetLife PDF] Falha ao gerar PDF via html2canvas/jsPDF, abrindo impressão:', err);
-    printFormattedReportWindow(order, customTemplate);
+    printFormattedReportWindow(order, customTemplate, signatures);
   }
 }
 
 /**
  * Opens a formatted A4 print preview window rendering ONLY the active HTML template (1:1 parity).
  */
-export function printFormattedReportWindow(order: Order, customTemplate?: ReportTemplate): void {
+export function printFormattedReportWindow(
+  order: Order,
+  customTemplate?: ReportTemplate,
+  signatures?: Signature[]
+): void {
   const normalizedOrder = normalizeOrderForPdf(order);
   const resolvedTemplate = customTemplate || normalizedOrder.template || DEFAULT_FALLBACK_TEMPLATE;
-  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, normalizedOrder);
+  const renderedHtml = renderReportHtmlWithDynamicTags(resolvedTemplate, normalizedOrder, signatures);
   const win = window.open('', '_blank', 'width=940,height=780');
   if (!win) {
-    void downloadOrderPdf(order, resolvedTemplate);
+    void downloadOrderPdf(order, resolvedTemplate, signatures);
     return;
   }
   win.document.write(`

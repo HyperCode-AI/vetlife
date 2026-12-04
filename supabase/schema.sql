@@ -47,8 +47,13 @@ CREATE TABLE IF NOT EXISTS public.exams (
     tube_type VARCHAR(255) NOT NULL,
     label_qty INTEGER NOT NULL DEFAULT 1 CHECK (label_qty >= 1),
     reference_template_id UUID REFERENCES public.report_templates(id) ON DELETE SET NULL,
+    default_report_html TEXT DEFAULT NULL,
+    report_mode VARCHAR(30) DEFAULT 'structured' CHECK (report_mode IN ('structured', 'rich_text', 'hybrid')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS default_report_html TEXT DEFAULT NULL;
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS report_mode VARCHAR(30) DEFAULT 'structured';
 
 CREATE INDEX IF NOT EXISTS idx_exams_code ON public.exams(code);
 CREATE INDEX IF NOT EXISTS idx_exams_section ON public.exams(section);
@@ -228,12 +233,15 @@ CREATE TABLE IF NOT EXISTS public.exam_results (
     exam_id UUID NOT NULL REFERENCES public.exams(id) ON DELETE RESTRICT,
     applied_price NUMERIC(10,2) NOT NULL DEFAULT 0.00 CHECK (applied_price >= 0),
     dynamic_content JSONB NOT NULL DEFAULT '{}'::jsonb,
+    rich_report_html TEXT DEFAULT NULL,
     reference_snapshot TEXT DEFAULT '',
     attachments JSONB NOT NULL DEFAULT '[]'::jsonb,
     pdf_url TEXT DEFAULT NULL,
     released_at TIMESTAMPTZ DEFAULT NULL,
     released_by UUID REFERENCES public.users(id) ON DELETE SET NULL
 );
+
+ALTER TABLE public.exam_results ADD COLUMN IF NOT EXISTS rich_report_html TEXT DEFAULT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_exam_results_order_id ON public.exam_results(order_id);
 CREATE INDEX IF NOT EXISTS idx_exam_results_exam_id ON public.exam_results(exam_id);
@@ -257,3 +265,18 @@ CREATE TABLE IF NOT EXISTS public.collection_requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_collection_requests_status ON public.collection_requests(status, created_at DESC);
+
+-- =============================================================================
+-- 13. TABELA: signatures (Cadastro de Assinaturas Digitais para Laudos — máx. 6)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS public.signatures (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    image_data_url TEXT NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    display_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_signatures_active_order
+    ON public.signatures(is_active, display_order, created_at);

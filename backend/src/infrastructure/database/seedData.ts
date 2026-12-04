@@ -12,11 +12,16 @@ import {
   Patient,
   PriceTable,
   ReportTemplate,
+  Signature,
   User,
   Vet,
   parseTubeTypeToLabelTemplates,
 } from '../../domain/entities';
 import { loadOfficialCatalog2026 } from './catalog2026';
+import {
+  buildExamInputFieldsForCatalogItem,
+  resolveExamTemplateConfig,
+} from './examFieldTemplates';
 
 export interface SeedDatabaseState {
   users: User[];
@@ -33,6 +38,7 @@ export interface SeedDatabaseState {
   examResults: ExamResult[];
   collectionRequests: CollectionRequest[];
   invoices: Invoice[];
+  signatures: Signature[];
 }
 
 export function createInitialSeedState(): SeedDatabaseState {
@@ -121,23 +127,7 @@ export function createInitialSeedState(): SeedDatabaseState {
 <div style="font-size:11px;color:#334155;line-height:1.55;">{{referencias}}</div>
 <div style="border-left:3px solid #0b2240;padding-left:8px;font-size:11px;font-weight:700;color:#118a8a;text-transform:uppercase;margin:14px 0 6px;">NOTA / OBSERVAÇÕES TÉCNICAS</div>
 <div style="border:1px solid #cbd5e1;border-left:4px solid #0b2240;background:#ffffff;padding:8px 10px;font-size:11px;color:#1e293b;line-height:1.5;">{{observacoes}}</div>`,
-      footer_html: `<table style="margin-top:22px;width:100%;border-collapse:collapse;">
-  <tr>
-    <td style="width:46%;text-align:center;vertical-align:top;padding:0 12px;">
-      <div style="border-top:1px solid #0b2240;padding-top:6px;">
-        <div style="font-size:11px;font-weight:700;color:#0b2240;">Dra. Kerollyn Isabela M. P. Silva</div>
-        <div style="font-size:10px;color:#118a8a;margin-top:2px;">Biomédica Patologista Clínica • CRBM: 50555</div>
-      </div>
-    </td>
-    <td style="width:8%;"></td>
-    <td style="width:46%;text-align:center;vertical-align:top;padding:0 12px;">
-      <div style="border-top:1px solid #0b2240;padding-top:6px;">
-        <div style="font-size:11px;font-weight:700;color:#0b2240;">Dra. Maysa Barbosa de Almeida</div>
-        <div style="font-size:10px;color:#118a8a;margin-top:2px;">Médica Veterinária • Responsável Técnica</div>
-      </div>
-    </td>
-  </tr>
-</table>
+      footer_html: `{{assinaturas}}
 <div style="border-top:2px solid #118a8a;margin:14px 0 10px;"></div>
 <table style="width:100%;border-collapse:collapse;font-size:9.5px;color:#334155;text-align:center;">
   <tr>
@@ -178,6 +168,7 @@ export function createInitialSeedState(): SeedDatabaseState {
         '{{resultados}}',
         '{{referencias}}',
         '{{observacoes}}',
+        '{{assinaturas}}',
       ],
       is_default: true,
       created_at: '2026-01-02T09:00:00.000Z',
@@ -255,23 +246,7 @@ export function createInitialSeedState(): SeedDatabaseState {
 <div style="font-size:11px;color:#334155;line-height:1.55;">{{referencias}}</div>
 <div style="border-left:3px solid #0b2240;padding-left:8px;font-size:11px;font-weight:700;color:#118a8a;text-transform:uppercase;margin:14px 0 6px;">NOTA / OBSERVAÇÕES TÉCNICAS</div>
 <div style="border:1px solid #cbd5e1;border-left:4px solid #0b2240;background:#ffffff;padding:8px 10px;font-size:11px;color:#1e293b;line-height:1.5;">{{observacoes}}</div>`,
-      footer_html: `<table style="margin-top:22px;width:100%;border-collapse:collapse;">
-  <tr>
-    <td style="width:46%;text-align:center;vertical-align:top;padding:0 12px;">
-      <div style="border-top:1px solid #0b2240;padding-top:6px;">
-        <div style="font-size:11px;font-weight:700;color:#0b2240;">Dra. Kerollyn Isabela M. P. Silva</div>
-        <div style="font-size:10px;color:#118a8a;margin-top:2px;">Biomédica Patologista Clínica • CRBM: 50555</div>
-      </div>
-    </td>
-    <td style="width:8%;"></td>
-    <td style="width:46%;text-align:center;vertical-align:top;padding:0 12px;">
-      <div style="border-top:1px solid #0b2240;padding-top:6px;">
-        <div style="font-size:11px;font-weight:700;color:#0b2240;">Dra. Maysa Barbosa de Almeida</div>
-        <div style="font-size:10px;color:#118a8a;margin-top:2px;">Médica Veterinária • Responsável Técnica</div>
-      </div>
-    </td>
-  </tr>
-</table>
+      footer_html: `{{assinaturas}}
 <div style="border-top:2px solid #118a8a;margin:14px 0 10px;"></div>
 <table style="width:100%;border-collapse:collapse;font-size:9.5px;color:#334155;text-align:center;">
   <tr>
@@ -312,6 +287,7 @@ export function createInitialSeedState(): SeedDatabaseState {
         '{{resultados}}',
         '{{referencias}}',
         '{{observacoes}}',
+        '{{assinaturas}}',
       ],
       is_default: false,
       created_at: '2026-01-03T10:00:00.000Z',
@@ -320,6 +296,7 @@ export function createInitialSeedState(): SeedDatabaseState {
 
   const rawCatalog2026 = loadOfficialCatalog2026();
   const examLabelTemplates: ExamLabelTemplate[] = [];
+  const examInputFields: ExamInputField[] = [];
 
   const exams: Exam[] = rawCatalog2026.map((item) => {
     const isMicroOrParas =
@@ -339,6 +316,10 @@ export function createInitialSeedState(): SeedDatabaseState {
     examLabelTemplates.push(...parsedTemplates);
     const totalQty = parsedTemplates.reduce((acc, lt) => acc + (Number(lt.label_qty) || 1), 0);
 
+    const templateConfig = resolveExamTemplateConfig(item);
+    const generatedFields = buildExamInputFieldsForCatalogItem(examId, item);
+    examInputFields.push(...generatedFields);
+
     return {
       id: examId,
       code: item.code,
@@ -356,274 +337,14 @@ export function createInitialSeedState(): SeedDatabaseState {
       label_qty: totalQty,
       label_templates: parsedTemplates,
       reference_template_id: isMicroOrParas ? 'tpl-micro-002' : 'tpl-default-001',
+      default_report_html: templateConfig.default_report_html,
+      report_mode: templateConfig.report_mode,
       base_price: Number(item.price),
       price: Number(item.price),
       active_price: Number(item.price),
       created_at: '2026-01-03T08:00:00.000Z',
     };
   });
-
-  const examInputFields: ExamInputField[] = [
-    // Hemograma Completo (exam-hemograma)
-    {
-      id: 'fld-hemo-1',
-      exam_id: 'exam-hemograma',
-      field_name: 'eritrocitos',
-      field_label: 'Eritrócitos (Hemácias)',
-      field_type: 'number',
-      unit: 'milhões/µL',
-      options: [],
-      is_required: true,
-      display_order: 1,
-    },
-    {
-      id: 'fld-hemo-2',
-      exam_id: 'exam-hemograma',
-      field_name: 'hemoglobina',
-      field_label: 'Hemoglobina',
-      field_type: 'number',
-      unit: 'g/dL',
-      options: [],
-      is_required: true,
-      display_order: 2,
-    },
-    {
-      id: 'fld-hemo-3',
-      exam_id: 'exam-hemograma',
-      field_name: 'hematocrito',
-      field_label: 'Hematócrito (VG)',
-      field_type: 'number',
-      unit: '%',
-      options: [],
-      is_required: true,
-      display_order: 3,
-    },
-    {
-      id: 'fld-hemo-4',
-      exam_id: 'exam-hemograma',
-      field_name: 'leucocitos_totais',
-      field_label: 'Leucócitos Totais',
-      field_type: 'number',
-      unit: '/µL',
-      options: [],
-      is_required: true,
-      display_order: 4,
-    },
-    {
-      id: 'fld-hemo-5',
-      exam_id: 'exam-hemograma',
-      field_name: 'plaquetas',
-      field_label: 'Contagem de Plaquetas',
-      field_type: 'number',
-      unit: 'mil/µL',
-      options: [],
-      is_required: true,
-      display_order: 5,
-    },
-    {
-      id: 'fld-hemo-6',
-      exam_id: 'exam-hemograma',
-      field_name: 'pesquisa_hemoparasitas',
-      field_label: 'Pesquisa de Hemoparasitas em Ponta de Orelha',
-      field_type: 'select',
-      unit: '',
-      options: [
-        'Negativa na amostra analisada',
-        'Positiva para Babesia spp.',
-        'Positiva para Ehrlichia spp.',
-        'Positiva para Anaplasma platys',
-        'Positiva para Mycoplasma haemofelis',
-      ],
-      is_required: true,
-      display_order: 6,
-    },
-    {
-      id: 'fld-hemo-7',
-      exam_id: 'exam-hemograma',
-      field_name: 'morfologia_celular',
-      field_label: 'Observações Morfológicas da Lâmina',
-      field_type: 'text',
-      unit: '',
-      options: [],
-      is_required: false,
-      display_order: 7,
-    },
-
-    // Bioquímico Renal e Hepático (exam-bioquimico)
-    {
-      id: 'fld-bioq-1',
-      exam_id: 'exam-bioquimico',
-      field_name: 'alt_tgp',
-      field_label: 'ALT (TGP - Alanina Aminotransferase)',
-      field_type: 'number',
-      unit: 'U/L',
-      options: [],
-      is_required: true,
-      display_order: 1,
-    },
-    {
-      id: 'fld-bioq-2',
-      exam_id: 'exam-bioquimico',
-      field_name: 'fosfatase_alcalina',
-      field_label: 'Fosfatase Alcalina (FA)',
-      field_type: 'number',
-      unit: 'U/L',
-      options: [],
-      is_required: true,
-      display_order: 2,
-    },
-    {
-      id: 'fld-bioq-3',
-      exam_id: 'exam-bioquimico',
-      field_name: 'ureia',
-      field_label: 'Ureia Sérica',
-      field_type: 'number',
-      unit: 'mg/dL',
-      options: [],
-      is_required: true,
-      display_order: 3,
-    },
-    {
-      id: 'fld-bioq-4',
-      exam_id: 'exam-bioquimico',
-      field_name: 'creatinina',
-      field_label: 'Creatinina Sérica',
-      field_type: 'number',
-      unit: 'mg/dL',
-      options: [],
-      is_required: true,
-      display_order: 4,
-    },
-    {
-      id: 'fld-bioq-5',
-      exam_id: 'exam-bioquimico',
-      field_name: 'proteinas_totais',
-      field_label: 'Proteínas Totais',
-      field_type: 'number',
-      unit: 'g/dL',
-      options: [],
-      is_required: true,
-      display_order: 5,
-    },
-    {
-      id: 'fld-bioq-6',
-      exam_id: 'exam-bioquimico',
-      field_name: 'aspecto_soro',
-      field_label: 'Aspecto do Soro',
-      field_type: 'select',
-      unit: '',
-      options: ['Límpido Normal', 'Discretamente Lipêmico', 'Lipêmico', 'Hemolisado', 'Ictérico'],
-      is_required: true,
-      display_order: 6,
-    },
-
-    // Coproparasitológico (exam-copro)
-    {
-      id: 'fld-copro-1',
-      exam_id: 'exam-copro',
-      field_name: 'consistencia_amostra',
-      field_label: 'Consistência e Aspecto Macroscópico',
-      field_type: 'select',
-      unit: '',
-      options: ['Pastosa firme (Normal)', 'Pastosa amolecida', 'Diarreica com muco', 'Sanguinolenta'],
-      is_required: true,
-      display_order: 1,
-    },
-    {
-      id: 'fld-copro-2',
-      exam_id: 'exam-copro',
-      field_name: 'contagem_ovos_opg',
-      field_label: 'Contagem de Ovos por Grama de Fezes (OPG)',
-      field_type: 'number',
-      unit: 'OPG',
-      options: [],
-      is_required: true,
-      display_order: 2,
-    },
-    {
-      id: 'fld-copro-3',
-      exam_id: 'exam-copro',
-      field_name: 'protozoarios_giardia',
-      field_label: 'Pesquisa de Cistos de Giardia spp. (Método Faust)',
-      field_type: 'select',
-      unit: '',
-      options: ['Ausentes na amostra', 'Raros cistos (+)', 'Moderados cistos (++)', 'Abundantes cistos (+++)'],
-      is_required: true,
-      display_order: 3,
-    },
-    {
-      id: 'fld-copro-4',
-      exam_id: 'exam-copro',
-      field_name: 'helmintos_identificados',
-      field_label: 'Helmintos / Parasitas Identificados',
-      field_type: 'text',
-      unit: '',
-      options: [],
-      is_required: true,
-      display_order: 4,
-    },
-
-    // Urocultura com Antibiograma (exam-urocultura)
-    {
-      id: 'fld-uro-1',
-      exam_id: 'exam-urocultura',
-      field_name: 'crescimento_bacteriano',
-      field_label: 'Crescimento Bacteriano em Meios Seletivos',
-      field_type: 'select',
-      unit: '',
-      options: [
-        'Positivo (> 100.000 UFC/mL)',
-        'Crescimento moderado (10.000 a 100.000 UFC/mL)',
-        'Ausência de crescimento bacteriano em 48h',
-      ],
-      is_required: true,
-      display_order: 1,
-    },
-    {
-      id: 'fld-uro-2',
-      exam_id: 'exam-urocultura',
-      field_name: 'agente_isolado',
-      field_label: 'Microrganismo Isolado',
-      field_type: 'text',
-      unit: '',
-      options: [],
-      is_required: true,
-      display_order: 2,
-    },
-    {
-      id: 'fld-uro-3',
-      exam_id: 'exam-urocultura',
-      field_name: 'contagem_colonia_ufc',
-      field_label: 'Contagem de Unidades Formadoras de Colônia',
-      field_type: 'number',
-      unit: 'UFC/mL',
-      options: [],
-      is_required: true,
-      display_order: 3,
-    },
-    {
-      id: 'fld-uro-4',
-      exam_id: 'exam-urocultura',
-      field_name: 'antibiograma_sensivel',
-      field_label: 'Antimicrobianos Sensíveis (S)',
-      field_type: 'text',
-      unit: '',
-      options: [],
-      is_required: true,
-      display_order: 4,
-    },
-    {
-      id: 'fld-uro-5',
-      exam_id: 'exam-urocultura',
-      field_name: 'antibiograma_resistente',
-      field_label: 'Antimicrobianos Resistentes (R)',
-      field_type: 'text',
-      unit: '',
-      options: [],
-      is_required: false,
-      display_order: 5,
-    },
-  ];
 
   const priceTables: PriceTable[] = [
     {
@@ -1145,5 +866,6 @@ export function createInitialSeedState(): SeedDatabaseState {
     })),
     collectionRequests: collectionRequests.map((c) => ({ ...c, id: toUuid(c.id) })),
     invoices: [],
+    signatures: [],
   };
 }

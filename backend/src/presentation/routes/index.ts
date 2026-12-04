@@ -233,6 +233,27 @@ export function createApiV1Router(): Router {
     controller.deleteReportTemplate
   );
 
+  // Digital Signatures (Cadastro de Assinaturas — máx. 6; leitura liberada para renderização de laudos)
+  router.get('/signatures', controller.listSignatures);
+  router.post(
+    '/signatures',
+    authenticate,
+    requireRole('admin'),
+    controller.createSignature
+  );
+  router.put(
+    '/signatures/:id',
+    authenticate,
+    requireRole('admin'),
+    controller.updateSignature
+  );
+  router.delete(
+    '/signatures/:id',
+    authenticate,
+    requireRole('admin'),
+    controller.deleteSignature
+  );
+
   // ===========================================================================
   // 5. Laboratory Routine: Patients, Vets, Orders, Labels & Results (HU-06 to HU-09)
   // ===========================================================================

@@ -23,6 +23,8 @@ interface RichHtmlEditorProps {
   minHeightClass?: string;
   placeholder?: string;
   isActive?: boolean;
+  showActiveTagBadge?: boolean;
+  headerActions?: React.ReactNode;
   insertTagRequest?: { tag: string; nonce: number } | null;
 }
 
@@ -42,28 +44,32 @@ export const RichHtmlEditor: React.FC<RichHtmlEditorProps> = ({
   minHeightClass = 'min-h-[120px]',
   placeholder = 'Digite e formate o conteúdo aqui...',
   isActive = false,
+  showActiveTagBadge = true,
+  headerActions,
   insertTagRequest,
 }) => {
   const editorRef = useRef<HTMLDivElement | null>(null);
-  const lastEmittedHtmlRef = useRef<string>(value);
+  const lastEmittedHtmlRef = useRef<string>(value || '');
   const lastInsertedNonceRef = useRef<number>(0);
 
-  // Sincroniza quando o modelo selecionado muda externamente
+  // Sincroniza apenas quando o valor externo difere do último HTML emitido e do DOM atual (evita salto de cursor)
   useEffect(() => {
     const el = editorRef.current;
     if (!el) return;
-    if (value !== lastEmittedHtmlRef.current && el.innerHTML !== value) {
-      el.innerHTML = value || '';
-      lastEmittedHtmlRef.current = value;
+    const incoming = value || '';
+    if (incoming !== lastEmittedHtmlRef.current && el.innerHTML !== incoming) {
+      el.innerHTML = incoming;
+      lastEmittedHtmlRef.current = incoming;
     }
   }, [value]);
 
   // Inicialização no primeiro mount
   useEffect(() => {
     const el = editorRef.current;
-    if (el && el.innerHTML !== value) {
-      el.innerHTML = value || '';
-      lastEmittedHtmlRef.current = value;
+    const incoming = value || '';
+    if (el && el.innerHTML !== incoming) {
+      el.innerHTML = incoming;
+      lastEmittedHtmlRef.current = incoming;
     }
   }, []);
 
@@ -71,6 +77,7 @@ export const RichHtmlEditor: React.FC<RichHtmlEditorProps> = ({
     const el = editorRef.current;
     if (!el) return;
     const html = el.innerHTML;
+    if (html === lastEmittedHtmlRef.current) return;
     lastEmittedHtmlRef.current = html;
     onChange(html);
   };
@@ -108,13 +115,16 @@ export const RichHtmlEditor: React.FC<RichHtmlEditorProps> = ({
     >
       {/* Cabeçalho do campo + Barra de ferramentas estilo Word */}
       <div className="bg-slate-50 border-b border-slate-200 px-3 py-2 space-y-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[12px] font-semibold text-[#0b2240]">{label}</span>
-          {isActive && (
-            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#1d9496]/10 text-[#1d9496]">
-              Campo ativo para inserir tags
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {headerActions}
+            {isActive && showActiveTagBadge && (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#1d9496]/10 text-[#1d9496]">
+                Campo ativo para inserir tags
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
@@ -280,7 +290,7 @@ export const RichHtmlEditor: React.FC<RichHtmlEditorProps> = ({
         onInput={emitChange}
         onBlur={emitChange}
         data-placeholder={placeholder}
-        className={`w-full px-4 py-3 text-[13px] text-[#0b2240] leading-relaxed focus:outline-none overflow-y-auto [&_h2]:text-lg [&_h2]:font-bold [&_h2]:mb-1 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:mb-1 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_hr]:my-2 [&_hr]:border-slate-300 ${minHeightClass}`}
+        className={`w-full px-4 py-3 text-[13px] text-[#0b2240] leading-relaxed focus:outline-none overflow-y-auto empty:before:content-[attr(data-placeholder)] empty:before:text-slate-400 empty:before:pointer-events-none [&_h2]:text-lg [&_h2]:font-bold [&_h2]:mb-1 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:mb-1 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_hr]:my-2 [&_hr]:border-slate-300 [&_table]:w-full [&_table]:border-collapse [&_td]:py-1 [&_td]:px-2 [&_th]:py-1 [&_th]:px-2 ${minHeightClass}`}
       />
     </div>
   );

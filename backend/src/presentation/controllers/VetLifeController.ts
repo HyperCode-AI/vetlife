@@ -6,6 +6,7 @@ import { OrderAndRoutineUseCases } from '../../application/use-cases/OrderAndRou
 import { PriceTableUseCases } from '../../application/use-cases/PriceTableUseCases';
 import { PublicAndPortalUseCases } from '../../application/use-cases/PublicAndPortalUseCases';
 import { ReferenceAndTemplateUseCases } from '../../application/use-cases/ReferenceAndTemplateUseCases';
+import { SignatureUseCases } from '../../application/use-cases/SignatureUseCases';
 import { IVetLifeRepository } from '../../domain/repositories/IVetLifeRepository';
 import { ForbiddenError } from '../../domain/errors/AppError';
 import {
@@ -21,7 +22,9 @@ import {
   createExamSchema,
   createPriceTableSchema,
   createReportTemplateSchema,
+  createSignatureSchema,
   internalLoginSchema,
+  updateSignatureSchema,
   vetLoginSchema,
 } from '../validators/schemas';
 
@@ -33,6 +36,7 @@ export class VetLifeController {
   private readonly orderUseCases: OrderAndRoutineUseCases;
   private readonly publicUseCases: PublicAndPortalUseCases;
   private readonly dashboardUseCases: DashboardUseCases;
+  private readonly signatureUseCases: SignatureUseCases;
 
   constructor(private readonly repo: IVetLifeRepository) {
     this.authUseCases = new AuthUseCases(repo);
@@ -42,6 +46,7 @@ export class VetLifeController {
     this.orderUseCases = new OrderAndRoutineUseCases(repo);
     this.publicUseCases = new PublicAndPortalUseCases(repo);
     this.dashboardUseCases = new DashboardUseCases(repo);
+    this.signatureUseCases = new SignatureUseCases(repo);
   }
 
   // ===========================================================================
@@ -249,6 +254,8 @@ export class VetLifeController {
         label_qty: derivedQtyFromTemplates ?? b.label_qty ?? b.labelQty ?? 1,
         label_templates: rawLabelTemplates,
         reference_template_id: b.reference_template_id ?? b.referenceTemplateId ?? null,
+        default_report_html: b.default_report_html ?? b.defaultReportHtml ?? null,
+        report_mode: b.report_mode ?? b.reportMode,
         base_price: resolvedPrice,
         price: resolvedPrice,
         input_fields: b.input_fields ?? b.inputFields,
@@ -296,6 +303,12 @@ export class VetLifeController {
         label_qty: derivedQtyFromTemplates ?? b.label_qty ?? b.labelQty,
         ...(rawLabelTemplates !== undefined ? { label_templates: rawLabelTemplates } : {}),
         reference_template_id: b.reference_template_id ?? b.referenceTemplateId,
+        ...(b.default_report_html !== undefined || b.defaultReportHtml !== undefined
+          ? { default_report_html: b.default_report_html ?? b.defaultReportHtml }
+          : {}),
+        ...(b.report_mode !== undefined || b.reportMode !== undefined
+          ? { report_mode: b.report_mode ?? b.reportMode }
+          : {}),
         base_price: resolvedPrice,
         price: resolvedPrice,
         input_fields: b.input_fields ?? b.inputFields,
@@ -1038,6 +1051,7 @@ export class VetLifeController {
         req.params.resultId,
         {
           dynamic_content: b.dynamic_content ?? b.dynamicContent,
+          rich_report_html: b.rich_report_html ?? b.richReportHtml,
           attachments: b.attachments,
           reference_snapshot: b.reference_snapshot ?? b.referenceSnapshot,
           notes: b.notes,
@@ -1119,7 +1133,8 @@ export class VetLifeController {
               );
               singleResultId = matchedRes?.id;
             }
-            buffer = buildOrderPdfBuffer(order, singleResultId);
+            const activeSignatures = await this.repo.listSignatures(true);
+            buffer = buildOrderPdfBuffer(order, singleResultId, activeSignatures);
           }
         } catch {
           // segue para 404 abaixo se não localizado
@@ -1770,6 +1785,100 @@ export class VetLifeController {
           filename,
           storage: uploaded.storage,
         },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // ===========================================================================
+  // SIGNATURES CRUD (Cadastro de Assinaturas Digitais para Laudos — máx. 6)
+  // ===========================================================================
+  public listSignatures = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const activeOnly =
+        String(req.query.activeOnly ?? req.query.active_only ?? '').toLowerCase() === 'true' ||
+        String(req.query.activeOnly ?? req.query.active_only ?? '') === '1';
+      const signatures = await this.signatureUseCases.listSignatures(activeOnly);
+      res.json({
+        success: true,
+        signatures,
+        data: signatures,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public createSignature = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const b = req.body || {};
+      const parsed = createSignatureSchema.parse({
+        name: b.name,
+        image_data_url: b.image_data_url ?? b.imageDataUrl,
+        is_active: b.is_active ?? b.isActive ?? true,
+        display_order: b.display_order ?? b.displayOrder,
+      });
+      const created = await this.signatureUseCases.createSignature(parsed);
+      res.status(201).json({
+        success: true,
+        signature: created,
+        data: created,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public updateSignature = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const b = req.body || {};
+      const parsed = updateSignatureSchema.parse({
+        ...(b.name !== undefined ? { name: b.name } : {}),
+        ...(b.image_data_url !== undefined || b.imageDataUrl !== undefined
+          ? { image_data_url: b.image_data_url ?? b.imageDataUrl }
+          : {}),
+        ...(b.is_active !== undefined || b.isActive !== undefined
+          ? { is_active: b.is_active ?? b.isActive }
+          : {}),
+        ...(b.display_order !== undefined || b.displayOrder !== undefined
+          ? { display_order: b.display_order ?? b.displayOrder }
+          : {}),
+      });
+      const updated = await this.signatureUseCases.updateSignature(req.params.id, parsed);
+      res.json({
+        success: true,
+        signature: updated,
+        data: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public deleteSignature = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      await this.signatureUseCases.deleteSignature(req.params.id);
+      res.json({
+        success: true,
+        deleted: true,
+        data: { deleted: true, id: req.params.id },
       });
     } catch (err) {
       next(err);

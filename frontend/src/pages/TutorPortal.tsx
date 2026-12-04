@@ -10,7 +10,14 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { Exam, Order } from '../types';
-import { api, formatAgeLabel, formatReferenceLinesHtml, resolveSideBySideReference } from '../services/api';
+import {
+  api,
+  formatAgeLabel,
+  formatReferenceLinesHtml,
+  resolveSideBySideReference,
+  sanitizeReportHtmlFragment,
+} from '../services/api';
+import { Signature, signaturesApi } from '../services/signaturesApi';
 import { downloadOrderPdf, printFormattedReportWindow } from '../utils/pdfGenerator';
 
 interface TutorPortalProps {
@@ -20,9 +27,17 @@ interface TutorPortalProps {
 export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => {
   const [protocolCode, setProtocolCode] = useState(initialProtocol || '');
   const [order, setOrder] = useState<Order | null>(null);
+  const [signatures, setSignatures] = useState<Signature[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedResultIds, setExpandedResultIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    signaturesApi
+      .list(true)
+      .then((list) => setSignatures(list))
+      .catch(() => {});
+  }, []);
 
   const fetchProtocol = async (codeToSearch: string) => {
     const clean = codeToSearch.trim();
@@ -76,7 +91,7 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
       window.open(ord.pdf_url, '_blank', 'noopener,noreferrer');
       return;
     }
-    void downloadOrderPdf(ord, ord.template);
+    void downloadOrderPdf(ord, ord.template, signatures);
   };
 
   const handleDownloadSingleExamPdf = (ord: Order, res: NonNullable<Order['results']>[number]) => {
@@ -84,7 +99,7 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
       window.open(res.pdf_url, '_blank', 'noopener,noreferrer');
       return;
     }
-    void downloadOrderPdf({ ...ord, results: [res] }, ord.template);
+    void downloadOrderPdf({ ...ord, results: [res] }, ord.template, signatures);
   };
 
   const resolveExamMeta = (res: NonNullable<Order['results']>[number]) => {
@@ -218,7 +233,7 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
                 </button>
                 <button
                   type="button"
-                  onClick={() => printFormattedReportWindow(order, order.template)}
+                  onClick={() => printFormattedReportWindow(order, order.template, signatures)}
                   className="flex-1 sm:flex-initial justify-center h-9 px-4 rounded-full border border-[#1d1d1f] text-[#1d1d1f] text-[12px] font-semibold inline-flex items-center gap-1.5 hover:bg-[#1d1d1f] hover:text-white transition cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5 shrink-0" />
@@ -319,7 +334,12 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
                 {results.map((res) => {
                   const meta = resolveExamMeta(res);
                   const isOpen = expandedResultIds.includes(res.id);
-                  const entries = Object.entries(res.dynamic_content || {});
+                  const entries = Object.entries(res.dynamic_content || {}).filter(
+                    ([k]) => !k.startsWith('__')
+                  );
+                  const richHtml = String(
+                    res.rich_report_html || res.dynamic_content?.__rich_report_html__ || ''
+                  ).trim();
 
                   return (
                     <div
@@ -374,52 +394,64 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
                       {/* Conteúdo Expandido do Exame */}
                       {isOpen && (
                         <div className="px-4 pb-4 pt-1 space-y-3 border-t border-black/5 bg-[#f5f5f7]">
-                          {entries.length === 0 ? (
+                          {entries.length === 0 && !richHtml ? (
                             <div className="bg-white rounded-xl p-3 text-[12px] text-[#707070]">
                               Este exame encontra-se em processamento técnico no laboratório.
                             </div>
                           ) : (
-                            <div className="bg-white rounded-xl p-3 overflow-x-auto">
-                              <table className="w-full text-left border-collapse text-[12px]">
-                                <thead>
-                                  <tr className="text-[10px] uppercase text-[#86868b] border-b border-[#e8e8ed]">
-                                    <th className="pb-2 pr-3 font-semibold">Parâmetro Analisado</th>
-                                    <th className="pb-2 px-3 font-semibold">Resultado Obtido</th>
-                                    <th className="pb-2 pl-3 font-semibold">
-                                      Valor de Referência ({order.patient?.species})
-                                    </th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-[#f0f0f5]">
-                                  {entries.map(([key, val]) => {
-                                    const fieldMeta = meta.fields.find((f) => f.field_name === key);
-                                    const rawLabel = fieldMeta?.field_label || key;
-                                    const unit = fieldMeta?.unit ? ` ${fieldMeta.unit}` : '';
-                                    const refText =
-                                      res.reference_snapshot ||
-                                      res.matched_reference?.reference_text_content ||
-                                      'Referência padrão da espécie.';
-                                    const sideRef = resolveSideBySideReference(key, rawLabel, refText);
-                                    return (
-                                      <tr key={key}>
-                                        <td className="py-2 pr-3 text-[#1d1d1f] font-medium">
-                                          {rawLabel}
-                                        </td>
-                                        <td className="py-2 px-3 font-mono font-bold text-[#0f766e]">
-                                          {String(val)}{unit}
-                                        </td>
-                                        <td
-                                          className="py-2 pl-3 text-[11.5px] text-[#5b6675] leading-snug"
-                                          dangerouslySetInnerHTML={{
-                                            __html: formatReferenceLinesHtml(sideRef),
-                                          }}
-                                        />
+                            <>
+                              {entries.length > 0 && (
+                                <div className="bg-white rounded-xl p-3 overflow-x-auto">
+                                  <table className="w-full text-left border-collapse text-[12px]">
+                                    <thead>
+                                      <tr className="text-[10px] uppercase text-[#86868b] border-b border-[#e8e8ed]">
+                                        <th className="pb-2 pr-3 font-semibold">Parâmetro Analisado</th>
+                                        <th className="pb-2 px-3 font-semibold">Resultado Obtido</th>
+                                        <th className="pb-2 pl-3 font-semibold">
+                                          Valor de Referência ({order.patient?.species})
+                                        </th>
                                       </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#f0f0f5]">
+                                      {entries.map(([key, val]) => {
+                                        const fieldMeta = meta.fields.find((f) => f.field_name === key);
+                                        const rawLabel = fieldMeta?.field_label || key;
+                                        const unit = fieldMeta?.unit ? ` ${fieldMeta.unit}` : '';
+                                        const refText =
+                                          res.reference_snapshot ||
+                                          res.matched_reference?.reference_text_content ||
+                                          'Referência padrão da espécie.';
+                                        const sideRef = resolveSideBySideReference(key, rawLabel, refText);
+                                        return (
+                                          <tr key={key}>
+                                            <td className="py-2 pr-3 text-[#1d1d1f] font-medium">
+                                              {rawLabel}
+                                            </td>
+                                            <td className="py-2 px-3 font-mono font-bold text-[#0f766e]">
+                                              {String(val)}{unit}
+                                            </td>
+                                            <td
+                                              className="py-2 pl-3 text-[11.5px] text-[#5b6675] leading-snug"
+                                              dangerouslySetInnerHTML={{
+                                                __html: formatReferenceLinesHtml(sideRef),
+                                              }}
+                                            />
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                              {richHtml && (
+                                <div
+                                  className="bg-white rounded-xl p-3.5 text-[12px] text-[#1d1d1f] leading-relaxed"
+                                  dangerouslySetInnerHTML={{
+                                    __html: sanitizeReportHtmlFragment(richHtml),
+                                  }}
+                                />
+                              )}
+                            </>
                           )}
 
                           {/* Valor de Referência */}

@@ -21,7 +21,14 @@ import {
   Loader2,
 } from 'lucide-react';
 import { CollectionRequest, Exam, Invoice, Order, Patient, Vet } from '../types';
-import { api, formatAgeLabel, formatReferenceLinesHtml, resolveSideBySideReference } from '../services/api';
+import {
+  api,
+  formatAgeLabel,
+  formatReferenceLinesHtml,
+  resolveSideBySideReference,
+  sanitizeReportHtmlFragment,
+} from '../services/api';
+import { Signature, signaturesApi } from '../services/signaturesApi';
 import { downloadOrderPdf, printFormattedReportWindow } from '../utils/pdfGenerator';
 import {
   BillingReportStatusFilter,
@@ -81,6 +88,7 @@ export const VetPortal: React.FC<VetPortalProps> = ({
   };
 
   const [orders, setOrders] = useState<Order[]>([]);
+  const [signatures, setSignatures] = useState<Signature[]>([]);
   const [collections, setCollections] = useState<CollectionRequest[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [catalogExams, setCatalogExams] = useState<Exam[]>([]);
@@ -131,7 +139,7 @@ export const VetPortal: React.FC<VetPortalProps> = ({
 
   const handleDownloadOrderPdf = async (ord: Order) => {
     try {
-      await downloadOrderPdf(ord, ord.template);
+      await downloadOrderPdf(ord, ord.template, signatures);
     } catch {
       showToast('Não foi possível gerar o PDF do laudo no momento.');
     }
@@ -140,7 +148,7 @@ export const VetPortal: React.FC<VetPortalProps> = ({
   const loadAllVetData = async () => {
     setLoading(true);
     try {
-      const [ordersList, collectionsList, catalogRes, invoicesList] = await Promise.all([
+      const [ordersList, collectionsList, catalogRes, invoicesList, sigsList] = await Promise.all([
         api.getVetOrders(vet?.id).catch(() => []),
         api.getVetCollections().catch(() => []),
         api.getVetCatalog().catch(() => ({
@@ -150,8 +158,10 @@ export const VetPortal: React.FC<VetPortalProps> = ({
           exams: [],
         })),
         api.getVetInvoices().catch(() => []),
+        signaturesApi.list(true).catch(() => []),
       ]);
       setOrders(ordersList);
+      setSignatures(sigsList);
       setCollections(collectionsList);
       setCatalogExams(catalogRes.exams);
       setCatalogTableName(catalogRes.price_table_name || 'Tabela Vigente');
@@ -673,7 +683,7 @@ export const VetPortal: React.FC<VetPortalProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => printFormattedReportWindow(selectedOrder, selectedOrder.template)}
+                        onClick={() => printFormattedReportWindow(selectedOrder, selectedOrder.template, signatures)}
                         className="p-2 rounded-full bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] cursor-pointer"
                         title="Imprimir Laudo"
                       >
@@ -700,49 +710,67 @@ export const VetPortal: React.FC<VetPortalProps> = ({
                         res.reference_snapshot ||
                         res.matched_reference?.reference_text_content ||
                         'Referência padrão';
+                      const visibleEntries = Object.entries(res.dynamic_content || {}).filter(
+                        ([k]) => !k.startsWith('__')
+                      );
+                      const richHtml = String(
+                        res.rich_report_html || res.dynamic_content?.__rich_report_html__ || ''
+                      ).trim();
                       return (
                         <div key={res.id} className="p-4 rounded-[20px] bg-[#f5f5f7] space-y-2.5">
                           <div className="font-display text-[15px] font-semibold text-[#1d1d1f]">
                             [{res.exam_code || res.exam?.code}] {res.exam_name || res.exam?.name}
                           </div>
-                          {Object.entries(res.dynamic_content || {}).length === 0 ? (
+                          {visibleEntries.length === 0 && !richHtml ? (
                             <div className="text-[12px] text-[#707070]">Em processamento laboratorial.</div>
                           ) : (
-                            <div className="bg-white rounded-[16px] p-3 overflow-x-auto">
-                              <table className="w-full text-left border-collapse text-[11.5px]">
-                                <thead>
-                                  <tr className="text-[10px] uppercase text-[#86868b] border-b border-[#e8e8ed]">
-                                    <th className="pb-1.5 pr-2 font-semibold">Parâmetro</th>
-                                    <th className="pb-1.5 px-2 font-semibold">Resultado</th>
-                                    <th className="pb-1.5 pl-2 font-semibold">Referência</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-[#f0f0f5]">
-                                  {Object.entries(res.dynamic_content).map(([k, v]) => {
-                                    const fMeta = fields.find((f) => f.field_name === k);
-                                    const rawLabel = fMeta?.field_label || k;
-                                    const unit = fMeta?.unit ? ` ${fMeta.unit}` : '';
-                                    const sideRef = resolveSideBySideReference(k, rawLabel, refText);
-                                    return (
-                                      <tr key={k}>
-                                        <td className="py-1.5 pr-2 font-medium text-[#1d1d1f]">
-                                          {rawLabel}
-                                        </td>
-                                        <td className="py-1.5 px-2 font-mono font-bold text-[#0f766e]">
-                                          {String(v)}{unit}
-                                        </td>
-                                        <td
-                                          className="py-1.5 pl-2 text-[11px] text-[#5b6675] leading-snug"
-                                          dangerouslySetInnerHTML={{
-                                            __html: formatReferenceLinesHtml(sideRef),
-                                          }}
-                                        />
+                            <>
+                              {visibleEntries.length > 0 && (
+                                <div className="bg-white rounded-[16px] p-3 overflow-x-auto">
+                                  <table className="w-full text-left border-collapse text-[11.5px]">
+                                    <thead>
+                                      <tr className="text-[10px] uppercase text-[#86868b] border-b border-[#e8e8ed]">
+                                        <th className="pb-1.5 pr-2 font-semibold">Parâmetro</th>
+                                        <th className="pb-1.5 px-2 font-semibold">Resultado</th>
+                                        <th className="pb-1.5 pl-2 font-semibold">Referência</th>
                                       </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
+                                    </thead>
+                                    <tbody className="divide-y divide-[#f0f0f5]">
+                                      {visibleEntries.map(([k, v]) => {
+                                        const fMeta = fields.find((f) => f.field_name === k);
+                                        const rawLabel = fMeta?.field_label || k;
+                                        const unit = fMeta?.unit ? ` ${fMeta.unit}` : '';
+                                        const sideRef = resolveSideBySideReference(k, rawLabel, refText);
+                                        return (
+                                          <tr key={k}>
+                                            <td className="py-1.5 pr-2 font-medium text-[#1d1d1f]">
+                                              {rawLabel}
+                                            </td>
+                                            <td className="py-1.5 px-2 font-mono font-bold text-[#0f766e]">
+                                              {String(v)}{unit}
+                                            </td>
+                                            <td
+                                              className="py-1.5 pl-2 text-[11px] text-[#5b6675] leading-snug"
+                                              dangerouslySetInnerHTML={{
+                                                __html: formatReferenceLinesHtml(sideRef),
+                                              }}
+                                            />
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                              {richHtml && (
+                                <div
+                                  className="bg-white rounded-[16px] p-3 text-[12px] text-[#1d1d1f] leading-relaxed"
+                                  dangerouslySetInnerHTML={{
+                                    __html: sanitizeReportHtmlFragment(richHtml),
+                                  }}
+                                />
+                              )}
+                            </>
                           )}
                         </div>
                       );

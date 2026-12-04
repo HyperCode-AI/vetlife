@@ -26,6 +26,7 @@ import {
   Tag,
   BookOpen,
   FileText,
+  PenTool,
 } from 'lucide-react';
 import { LandingPage } from './pages/LandingPage';
 import { TutorPortal } from './pages/TutorPortal';
@@ -917,6 +918,7 @@ export const App: React.FC = () => {
                                     { id: 'prices' as SettingsSubTab, label: 'Tabelas de Preços', icon: Tag },
                                     { id: 'references' as SettingsSubTab, label: 'Valores de Referência', icon: BookOpen },
                                     { id: 'templates' as SettingsSubTab, label: 'Modelos de Laudos', icon: FileText },
+                                    { id: 'signatures' as SettingsSubTab, label: 'Assinaturas', icon: PenTool },
                                     { id: 'users' as SettingsSubTab, label: 'Usuários do Lab', icon: Users },
                                     { id: 'vets' as SettingsSubTab, label: 'Veterinários & Clínicas', icon: Stethoscope },
                                   ] as const

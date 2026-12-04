@@ -6,6 +6,11 @@ import { OrderAndRoutineUseCases } from '../application/use-cases/OrderAndRoutin
 import { PriceTableUseCases } from '../application/use-cases/PriceTableUseCases';
 import { PublicAndPortalUseCases } from '../application/use-cases/PublicAndPortalUseCases';
 import { ReferenceAndTemplateUseCases } from '../application/use-cases/ReferenceAndTemplateUseCases';
+import { SignatureUseCases } from '../application/use-cases/SignatureUseCases';
+import {
+  ReportRendererService,
+  buildSignaturesBlockHtml,
+} from '../domain/services/ReportRendererService';
 import { HybridVetLifeRepository } from '../infrastructure/repositories/HybridVetLifeRepository';
 import { buildThermalLabelsPdfBuffer } from '../utils/pdfStorage';
 
@@ -731,10 +736,232 @@ async function runCrudUnitTests(): Promise<void> {
     assert.ok(txt.includes('057'));
     assert.ok(txt.includes('078'));
     assert.ok(!txt.includes('0074120571'), 'Não deve renderizar valor de código de barras');
-    console.log('✅ [11/11] Unit Test: buildThermalLabelsPdfBuffer (50x30mm, P&B, sem código de barras)');
+    console.log('✅ [11/13] Unit Test: buildThermalLabelsPdfBuffer (50x30mm, P&B, sem código de barras)');
   }
 
-  console.log('\n🎉 TODOS OS 11 GRUPOS DE TESTES UNITÁRIOS DE CRUD, AGENDAMENTO E ETIQUETAS PASSARAM!');
+  // =========================================================================
+  // 12. UNIT & HTTP TEST: SIGNATURES CRUD (MAX 6, ACTIVE TOGGLE, LAYOUT)
+  // =========================================================================
+  {
+    const sigUC = new SignatureUseCases(repo);
+    const samplePng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    // Create 6 signatures (max allowed)
+    const createdIds: string[] = [];
+    for (let i = 1; i <= 6; i++) {
+      const sig = await sigUC.createSignature({
+        name: `Dra. Assinatura ${i}`,
+        image_data_url: samplePng,
+        is_active: i <= 5, // 5 active, 1 inactive
+        display_order: i - 1,
+      });
+      assert.ok(sig.id);
+      createdIds.push(sig.id);
+    }
+
+    // 7th signature MUST fail with exact max-6 message
+    await assert.rejects(
+      () =>
+        sigUC.createSignature({
+          name: 'Dra. Setima Assinatura',
+          image_data_url: samplePng,
+          is_active: true,
+        }),
+      /Limite máximo de 6 assinaturas cadastradas atingido\./
+    );
+
+    const allSigs = await sigUC.listSignatures(false);
+    assert.strictEqual(allSigs.length, 6);
+    const activeSigs = await sigUC.listSignatures(true);
+    assert.strictEqual(activeSigs.length, 5);
+
+    // Toggle active status on 6th signature -> now 6 active
+    const toggled = await sigUC.updateSignature(createdIds[5], { is_active: true });
+    assert.strictEqual(toggled.is_active, true);
+    const allSixActive = await sigUC.listSignatures(true);
+    assert.strictEqual(allSixActive.length, 6);
+
+    // Verify buildSignaturesBlockHtml layout: 6 -> 2 tables of 3 columns (33.3333%)
+    const html6 = buildSignaturesBlockHtml(allSixActive);
+    assert.strictEqual((html6.match(/<table /g) || []).length, 2);
+    assert.strictEqual((html6.match(/<img /g) || []).length, 6);
+    assert.ok(!html6.includes('border-top'), 'Assinaturas não devem renderizar linha border-top duplicada');
+    assert.ok(!html6.includes('>Dra. Assinatura 1<'), 'Assinaturas não devem duplicar nome em texto no laudo');
+
+    // Verify 4 active -> 2 rows: 3 cols + 1 col (100%)
+    const html4 = buildSignaturesBlockHtml(allSixActive.slice(0, 4));
+    assert.strictEqual((html4.match(/<table /g) || []).length, 2);
+    assert.ok(html4.includes('width:100%'), 'Segunda linha com 1 assinatura deve ser centralizada em 1 coluna (100%)');
+
+    // Verify HTTP endpoints & 400 on 7th
+    const adminLogin = await invokeApp('POST', '/auth/login', {
+      email: 'admin@vetlifelab.com.br',
+      password: 'VetLifeL@b2026',
+    });
+    const adminToken: string = adminLogin.json.token;
+
+    const httpCreatedIds: string[] = [];
+    for (let i = 1; i <= 6; i++) {
+      const r = await invokeApp(
+        'POST',
+        '/signatures',
+        { name: `HTTP Sig ${i}`, image_data_url: samplePng, is_active: i <= 2 },
+        adminToken
+      );
+      assert.strictEqual(r.status, 201);
+      assert.ok(r.json.signature?.id);
+      httpCreatedIds.push(r.json.signature.id);
+    }
+
+    const seventhRes = await invokeApp(
+      'POST',
+      '/signatures',
+      { name: 'HTTP Sig 7', image_data_url: samplePng, is_active: true },
+      adminToken
+    );
+    assert.strictEqual(seventhRes.status, 400);
+    assert.ok(
+      String(seventhRes.json.message || '').includes('Limite máximo de 6 assinaturas cadastradas atingido.')
+    );
+
+    const listAllHttp = await invokeApp('GET', '/signatures');
+    assert.strictEqual(listAllHttp.status, 200);
+    assert.strictEqual(listAllHttp.json.signatures.length, 6);
+
+    const listActiveHttp = await invokeApp('GET', '/signatures?activeOnly=true');
+    assert.strictEqual(listActiveHttp.status, 200);
+    assert.strictEqual(listActiveHttp.json.signatures.length, 2);
+
+    const updHttp = await invokeApp(
+      'PUT',
+      `/signatures/${httpCreatedIds[0]}`,
+      { is_active: false, name: 'HTTP Sig 1 Editada' },
+      adminToken
+    );
+    assert.strictEqual(updHttp.status, 200);
+    assert.strictEqual(updHttp.json.signature.is_active, false);
+    assert.strictEqual(updHttp.json.signature.name, 'HTTP Sig 1 Editada');
+
+    for (const sid of httpCreatedIds) {
+      const delRes = await invokeApp('DELETE', `/signatures/${sid}`, undefined, adminToken);
+      assert.strictEqual(delRes.status, 200);
+      assert.strictEqual(delRes.json.deleted, true);
+    }
+
+    for (const sid of createdIds) {
+      await sigUC.deleteSignature(sid);
+    }
+    console.log('✅ [12/13] Unit & HTTP CRUD: Signatures (Max 6, Active Toggle, Layout 1..6)');
+  }
+
+  // =========================================================================
+  // 13. UNIT TEST: EXAM DYNAMIC FIELDS & PRE-TEXT TEMPLATES (ALL 195 EXAMS)
+  // =========================================================================
+  {
+    const allExams = await examUC.listExams();
+    assert.ok(allExams.length >= 195, `Esperado >= 195 exames, encontrado ${allExams.length}`);
+
+    // Every single exam must have dynamic input_fields
+    const missingFields = allExams.filter((e) => !e.input_fields || e.input_fields.length === 0);
+    assert.strictEqual(
+      missingFields.length,
+      0,
+      `Exames sem input_fields: ${missingFields.map((e) => e.code).join(', ')}`
+    );
+
+    // Hemograma Completo (057) & Silvestres (200)
+    const hemo057 = allExams.find((e) => e.code === '057');
+    assert.ok(hemo057);
+    assert.strictEqual(hemo057!.report_mode, 'hybrid');
+    assert.ok(hemo057!.default_report_html && hemo057!.default_report_html.includes('HEMOGRAMA COMPLETO'));
+    const hemoFieldNames = new Set((hemo057!.input_fields || []).map((f) => f.field_name));
+    for (const reqField of [
+      'eritrocitos',
+      'hemoglobina',
+      'hematocrito',
+      'vcm',
+      'hcm',
+      'chcm',
+      'observacao_eritrograma',
+      'plaquetas',
+      'leucocitos_totais',
+      'bastonetes_rel',
+      'bastonetes_abs',
+      'segmentados_rel',
+      'segmentados_abs',
+      'linfocitos_rel',
+      'linfocitos_abs',
+      'monocitos_rel',
+      'monocitos_abs',
+      'eosinofilos_rel',
+      'eosinofilos_abs',
+      'basofilos_rel',
+      'basofilos_abs',
+      'observacao_leucograma',
+      'proteinas_plasmaticas',
+      'material',
+      'metodo',
+    ]) {
+      assert.ok(hemoFieldNames.has(reqField), `Hemograma 057 deve conter campo '${reqField}'`);
+    }
+
+    // Rich-text pre-filled templates
+    for (const code of ['193', '195', '197', '207', '191', '136', '137', '058', '104', '204', '017']) {
+      const ex = allExams.find((e) => e.code === code);
+      assert.ok(ex, `Exame ${code} deve existir`);
+      assert.strictEqual(ex!.report_mode, 'rich_text', `Exame ${code} deve ser rich_text`);
+      assert.ok(ex!.default_report_html && ex!.default_report_html.length > 30, `Exame ${code} deve ter pré-texto`);
+    }
+
+    // Hybrid templates
+    for (const code of ['057', '200', '107', '205', '108', '143', '145']) {
+      const ex = allExams.find((e) => e.code === code);
+      assert.ok(ex, `Exame ${code} deve existir`);
+      assert.strictEqual(ex!.report_mode, 'hybrid', `Exame ${code} deve ser hybrid`);
+      assert.ok(ex!.default_report_html && ex!.default_report_html.length > 30, `Exame ${code} deve ter pré-texto`);
+    }
+
+    // Pure structured exams must NOT force default_report_html
+    for (const code of ['065', '078', '149', '120', '182']) {
+      const ex = allExams.find((e) => e.code === code);
+      assert.ok(ex, `Exame ${code} deve existir`);
+      assert.strictEqual(ex!.report_mode, 'structured', `Exame ${code} deve ser structured`);
+      assert.strictEqual(ex!.default_report_html, null, `Exame ${code} não deve ter default_report_html`);
+    }
+
+    // ReportRendererService renders rich_report_html without double-escaping and replaces {{assinaturas}}
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    assert.ok(defaultTpl.footer_html.includes('{{assinaturas}}'), 'Template padrão deve usar {{assinaturas}}');
+    const orders = await repo.listOrders();
+    const sampleOrder = orders[0];
+    const sampleRes = sampleOrder.results![0];
+    const rendered = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: sampleOrder,
+      patient: sampleOrder.patient!,
+      vet: sampleOrder.vet!,
+      exam: sampleRes.exam!,
+      result: { ...sampleRes, rich_report_html: '<p><strong>Achado rico</strong> formatado.</p>' },
+      signatures: [
+        {
+          id: 'sig-1',
+          name: 'Dra. Teste',
+          image_data_url: 'data:image/png;base64,AAAA',
+          is_active: true,
+          display_order: 0,
+          created_at: new Date().toISOString(),
+        },
+      ],
+    });
+    assert.ok(rendered.includes('<strong>Achado rico</strong>'), 'rich_report_html não deve ser escapado');
+    assert.ok(rendered.includes('data:image/png;base64,AAAA'), 'Assinatura ativa deve ser renderizada no rodapé');
+    assert.ok(!rendered.includes('{{assinaturas}}'), 'Tag {{assinaturas}} deve ser substituída');
+    console.log('✅ [13/13] Unit Test: Exam Fields/Templates (195 exames) & ReportRendererService (rich_report_html + {{assinaturas}})');
+  }
+
+  console.log('\n🎉 TODOS OS 13 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

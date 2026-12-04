@@ -1,4 +1,4 @@
-import { Exam, ExamResult, Order, Patient, ReportTemplate, Vet } from '../entities';
+import { Exam, ExamResult, Order, Patient, ReportTemplate, Signature, Vet } from '../entities';
 
 /**
  * Decodifica entidades HTML comuns, incluindo &nbsp; e &nbsp malformado sem ponto e vírgula.
@@ -222,8 +222,54 @@ export function formatReferenceLinesHtml(raw: string): string {
 }
 
 /**
+ * Renders active signatures (max 6) in max 2 centered rows of max 3 equal columns.
+ * Image-only (no duplicate text name or border-top line) since uploaded PNGs already
+ * include the handwritten signature, full name, and CRBM/CRMV.
+ */
+export function buildSignaturesBlockHtml(signatures?: Signature[]): string {
+  if (!Array.isArray(signatures) || signatures.length === 0) {
+    return '';
+  }
+
+  const active = [...signatures]
+    .filter((s) => s && s.is_active && typeof s.image_data_url === 'string' && s.image_data_url.trim().length > 0)
+    .sort((a, b) => {
+      const orderDiff = Number(a.display_order ?? 0) - Number(b.display_order ?? 0);
+      if (orderDiff !== 0) return orderDiff;
+      return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    })
+    .slice(0, 6);
+
+  if (active.length === 0) {
+    return '';
+  }
+
+  const rows: Signature[][] = [];
+  rows.push(active.slice(0, 3));
+  if (active.length > 3) {
+    rows.push(active.slice(3, 6));
+  }
+
+  const renderRow = (row: Signature[]): string => {
+    const colWidth = (100 / row.length).toFixed(4).replace(/\.?0+$/, '');
+    const cells = row
+      .map((sig) => {
+        const src = escapeHtml(sig.image_data_url.trim());
+        const alt = escapeHtml(sig.name || 'Assinatura');
+        return `<td style="width:${colWidth}%;text-align:center;vertical-align:middle;padding:6px 10px;"><img src="${src}" alt="${alt}" style="max-height:76px;max-width:220px;width:auto;height:auto;object-fit:contain;display:inline-block;margin:0 auto;" /></td>`;
+      })
+      .join('');
+    return `<table style="width:100%;border-collapse:collapse;table-layout:fixed;margin-top:12px;"><tr>${cells}</tr></table>`;
+  };
+
+  return `<div class="vetlife-signatures-block" style="margin-top:18px;margin-bottom:8px;">${rows
+    .map(renderRow)
+    .join('')}</div>`;
+}
+
+/**
  * SRP & OCP: Domain service responsible for HU-05
- * Renders dynamic report templates replacing tags like {{logo}}, {{paciente}}, {{protocolo}}, {{resultados}}, {{referencias}}.
+ * Renders dynamic report templates replacing tags like {{logo}}, {{paciente}}, {{protocolo}}, {{resultados}}, {{referencias}}, {{assinaturas}}.
  */
 export class ReportRendererService {
   public renderExamResultHtml(params: {
@@ -233,10 +279,23 @@ export class ReportRendererService {
     vet: Vet;
     exam: Exam;
     result: ExamResult;
+    signatures?: Signature[];
   }): string {
-    const { template, order, patient, vet, exam, result } = params;
+    const { template, order, patient, vet, exam, result, signatures } = params;
 
-    const resultsRows = Object.entries(result.dynamic_content || {})
+    const rawRichHtml =
+      typeof result.rich_report_html === 'string' && result.rich_report_html.trim().length > 0
+        ? result.rich_report_html.trim()
+        : typeof result.dynamic_content?.__rich_report_html__ === 'string' &&
+            String(result.dynamic_content.__rich_report_html__).trim().length > 0
+          ? String(result.dynamic_content.__rich_report_html__).trim()
+          : '';
+
+    const visibleEntries = Object.entries(result.dynamic_content || {}).filter(
+      ([key]) => key !== '__rich_report_html__'
+    );
+
+    const resultsRows = visibleEntries
       .map(([key, value], idx) => {
         const fieldDef = exam.input_fields?.find((f) => f.field_name === key);
         const label = escapeHtml(decodeHtmlEntities(fieldDef?.field_label || key));
@@ -254,7 +313,11 @@ export class ReportRendererService {
       })
       .join('');
 
-    const resultadosTable = `<div style="margin-top:12px;margin-bottom:14px;clear:both;display:block;"><table style="width:100%;border-collapse:collapse;margin:0;font-size:12px;">
+    const resultadosContent = rawRichHtml
+      ? `<div class="vetlife-rich-report" style="margin-top:12px;margin-bottom:14px;font-size:12px;line-height:1.55;color:#0b2240;">${sanitizeReportHtmlFragment(
+          rawRichHtml
+        )}</div>`
+      : `<div style="margin-top:12px;margin-bottom:14px;clear:both;display:block;"><table style="width:100%;border-collapse:collapse;margin:0;font-size:12px;">
       <thead>
         <tr style="background:#118a8a;color:#ffffff;text-align:left;">
           <th style="padding:8px 10px;border:1px solid #118a8a;width:36%;font-weight:700;">Parâmetro Analisado</th>
@@ -270,6 +333,7 @@ export class ReportRendererService {
       : new Date().toLocaleString('pt-BR');
 
     const logoHtml = `<img src="/images/vetlife-logo.jpg" alt="VetLife" style="height:44px;width:auto;object-fit:contain;border-radius:8px;" />`;
+    const signaturesHtml = buildSignaturesBlockHtml(signatures);
 
     const replacements: Record<string, string> = {
       '{{logo}}': logoHtml,
@@ -287,14 +351,20 @@ export class ReportRendererService {
       '{{data_liberacao}}': releaseDateFormatted,
       '{{exame}}': escapeHtml(`${exam.code} - ${exam.name}`),
       '{{secao}}': escapeHtml(exam.section),
-      '{{resultados}}': resultadosTable,
+      '{{resultados}}': resultadosContent,
       '{{referencias}}': formatReferenceLinesHtml(result.reference_snapshot || ''),
       '{{observacoes}}': escapeHtml(
         decodeHtmlEntities(order.notes || 'Sem observações clínicas adicionais.')
       ),
+      '{{assinaturas}}': signaturesHtml,
     };
 
-    let combined = `${template.header_html}\n${template.body_template}\n${template.footer_html}`;
+    const footerTemplate =
+      signaturesHtml && !template.footer_html.includes('{{assinaturas}}')
+        ? `${signaturesHtml}\n${template.footer_html}`
+        : template.footer_html;
+
+    let combined = `${template.header_html}\n${template.body_template}\n${footerTemplate}`;
     for (const [tag, val] of Object.entries(replacements)) {
       combined = combined.split(tag).join(val);
     }

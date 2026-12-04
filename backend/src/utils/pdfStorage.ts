@@ -1,4 +1,4 @@
-import { Invoice, Order, SampleLabel } from '../domain/entities';
+import { Invoice, Order, SampleLabel, Signature } from '../domain/entities';
 import {
   decodeHtmlEntities,
   resolveSideBySideReference,
@@ -211,7 +211,11 @@ function formatOrderDateTimeBr(iso?: string | null): string {
  * (Navy #0b2240 + Teal #118a8a + Soft Tint #f0f8f8, Helvetica/Helvetica-Bold)
  * para um exame especifico (singleResultId) ou concatenando todos os exames do atendimento.
  */
-export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buffer {
+export function buildOrderPdfBuffer(
+  order: Order,
+  singleResultId?: string,
+  activeSignatures?: Signature[]
+): Buffer {
   const W = 595;
   const H = 842;
   const M_LEFT = 36;
@@ -528,6 +532,7 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
       }
     }
     for (const [k, val] of Object.entries(rawDynamic)) {
+      if (k === '__rich_report_html__') continue;
       if (seenKeys.has(k)) continue;
       if (isNonEmpty(val)) {
         orderedEntries.push([k, val]);
@@ -535,8 +540,26 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     }
     const entries = orderedEntries;
     const resolvedRefSnapshot = resolveResultReferenceSnapshot(res);
+    const rawRichHtml =
+      typeof res.rich_report_html === 'string' && res.rich_report_html.trim().length > 0
+        ? res.rich_report_html.trim()
+        : typeof rawDynamic.__rich_report_html__ === 'string' &&
+            String(rawDynamic.__rich_report_html__).trim().length > 0
+          ? String(rawDynamic.__rich_report_html__).trim()
+          : '';
 
-    if (entries.length === 0) {
+    if (rawRichHtml) {
+      const richLines = splitPipeReferenceLines(rawRichHtml, CONTENT_W - 18, 8.0);
+      const richLineStep = 11.2;
+      const boxH = richLines.length * richLineStep + 16;
+      ensureSpace(Math.min(boxH, 120));
+      for (const rl of richLines) {
+        ensureSpace(16);
+        drawText(rl, M_LEFT + 6, y - 10, 8.0, false, TEXT_DARK);
+        y -= richLineStep;
+      }
+      y -= 10;
+    } else if (entries.length === 0) {
       ensureSpace(24);
       drawRectFill(M_LEFT, y - 20, CONTENT_W, 20, WHITE_FILL);
       drawRectStroke(M_LEFT, y - 20, CONTENT_W, 20, BORDER_STROKE, 0.5);
@@ -717,50 +740,43 @@ export function buildOrderPdfBuffer(order: Order, singleResultId?: string): Buff
     y -= obsH + 12;
   }
 
-  // Dual Signatures Block (Kerollyn & Maysa)
-  ensureSpace(66);
-  y -= 14;
-  const sigLineY = y - 10;
-  const leftSigStart = M_LEFT + 20;
-  const leftSigEnd = M_LEFT + 235;
-  const rightSigStart = M_LEFT + 288;
-  const rightSigEnd = W - M_RIGHT - 20;
+  // Dynamic Active Signatures Block (max 6, max 3 per row, max 2 rows centered)
+  const resolvedActiveSigs = Array.isArray(activeSignatures)
+    ? [...activeSignatures]
+        .filter((s) => s && s.is_active)
+        .sort((a, b) => Number(a.display_order ?? 0) - Number(b.display_order ?? 0))
+        .slice(0, 6)
+    : [];
 
-  drawLine(leftSigStart, sigLineY, leftSigEnd, sigLineY, NAVY_STROKE, 0.8);
-  drawText(
-    'Dra. Kerollyn Isabela Macedo Passos Silva',
-    leftSigStart + 6,
-    sigLineY - 11,
-    7.8,
-    true,
-    NAVY_FILL
-  );
-  drawText(
-    'Biomedica Patologista Clinica | VetLife Lab',
-    leftSigStart + 14,
-    sigLineY - 21,
-    7.0,
-    false,
-    TEAL_FILL
-  );
-
-  drawLine(rightSigStart, sigLineY, rightSigEnd, sigLineY, NAVY_STROKE, 0.8);
-  drawText(
-    'Dra. Maysa Barbosa de Almeida',
-    rightSigStart + 26,
-    sigLineY - 11,
-    7.8,
-    true,
-    NAVY_FILL
-  );
-  drawText(
-    'Medica Veterinaria | Responsavel Tecnica (RT)',
-    rightSigStart + 12,
-    sigLineY - 21,
-    7.0,
-    false,
-    TEAL_FILL
-  );
+  if (resolvedActiveSigs.length > 0) {
+    const sigRows: Signature[][] = [resolvedActiveSigs.slice(0, 3)];
+    if (resolvedActiveSigs.length > 3) {
+      sigRows.push(resolvedActiveSigs.slice(3, 6));
+    }
+    for (const row of sigRows) {
+      ensureSpace(46);
+      y -= 12;
+      const colW = CONTENT_W / row.length;
+      const sigLineY = y - 10;
+      row.forEach((sig, colIdx) => {
+        const colLeft = M_LEFT + colIdx * colW;
+        const linePad = Math.min(24, colW * 0.14);
+        drawLine(colLeft + linePad, sigLineY, colLeft + colW - linePad, sigLineY, NAVY_STROKE, 0.7);
+        const label = toPlainAsciiPdf(sig.name || 'Responsavel Tecnico');
+        const labelW = estimateHelveticaWidth(label, 7.6, true);
+        const centerX = colLeft + Math.max(4, (colW - labelW) / 2);
+        drawText(label, centerX, sigLineY - 11, 7.6, true, NAVY_FILL);
+      });
+      y -= 32;
+    }
+  } else if (activeSignatures === undefined) {
+    ensureSpace(34);
+    y -= 10;
+    const note = 'Documento assinado e validado eletronicamente — VetLife Diagnosticos Veterinarios';
+    const noteW = estimateHelveticaWidth(note, 7.2, false);
+    drawText(note, M_LEFT + Math.max(0, (CONTENT_W - noteW) / 2), y - 10, 7.2, false, TEXT_MUTED);
+    y -= 22;
+  }
 
   // Append standardized VetLife Footer on EVERY page
   const totalPages = pages.length;

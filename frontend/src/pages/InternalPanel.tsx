@@ -69,11 +69,15 @@ import {
   resolveSideBySideReference,
 } from '../services/api';
 import { RichHtmlEditor } from '../components/RichHtmlEditor';
+import { SignaturesManager } from '../components/SignaturesManager';
+import { LaudoEditorPanel } from '../components/LaudoEditorPanel';
+import { Signature, signaturesApi } from '../services/signaturesApi';
 import {
   downloadOrderPdf,
   downloadThermalLabelsPdf,
   generateOrderPdfBlob,
   printCollectionLabelsWindow,
+  printFormattedReportWindow,
 } from '../utils/pdfGenerator';
 
 export type InternalTab =
@@ -91,6 +95,7 @@ export type SettingsSubTab =
   | 'prices'
   | 'references'
   | 'templates'
+  | 'signatures'
   | 'users'
   | 'vets';
 
@@ -218,6 +223,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [priceTables, setPriceTables] = useState<PriceTable[]>([]);
   const [references, setReferences] = useState<ExamReference[]>([]);
   const [templates, setTemplates] = useState<ReportTemplate[]>([]);
+  const [signatures, setSignatures] = useState<Signature[]>([]);
   const [vets, setVets] = useState<Vet[]>([]);
   const [labUsers, setLabUsers] = useState<User[]>([]);
   const [userSearch, setUserSearch] = useState('');
@@ -258,11 +264,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [selectedOrderId, setSelectedOrderId] = useState<string>('ord-03');
   const [selectedResultId, setSelectedResultId] = useState<string>('');
   const [dynamicValues, setDynamicValues] = useState<Record<string, any>>({});
-  const [customParamName, setCustomParamName] = useState('');
-  const [customParamValue, setCustomParamValue] = useState('');
+  const [richReportHtml, setRichReportHtml] = useState<string>('');
   const [attachments, setAttachments] = useState<ExamAttachment[]>([]);
-  const [newAttachmentName, setNewAttachmentName] = useState('');
-  const [newAttachmentUrl, setNewAttachmentUrl] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('tpl-default-01');
 
   const [editingExamId, setEditingExamId] = useState<string | null>(null);
@@ -502,6 +505,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         prices: 'Tabelas de Preços',
         references: 'Valores de Referência',
         templates: 'Modelos de Laudos',
+        signatures: 'Assinaturas',
         users: 'Usuários do Laboratório',
         vets: 'Veterinários & Clínicas',
       };
@@ -719,6 +723,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     liveEdit?: {
       resultId?: string;
       dynamicValues?: Record<string, any>;
+      richReportHtml?: string;
       attachments?: ExamAttachment[];
     }
   ): Order => {
@@ -752,6 +757,9 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         const rawDynamic = isLiveTarget
           ? liveEdit?.dynamicValues || {}
           : r.dynamic_content || {};
+        const resolvedRichHtml = isLiveTarget
+          ? liveEdit?.richReportHtml ?? null
+          : r.rich_report_html ?? r.dynamic_content?.__rich_report_html__ ?? null;
 
         return {
           ...r,
@@ -763,6 +771,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           matched_reference: matchedRef || r.matched_reference || null,
           reference_snapshot: resolvedRefSnapshot,
           dynamic_content: sanitizeDynamicContent(rawDynamic),
+          rich_report_html: resolvedRichHtml,
           attachments: isLiveTarget ? liveEdit?.attachments || [] : r.attachments,
         };
       }),
@@ -772,7 +781,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const handleDownloadOrderPdf = async (ord: Order, overrideTemplate?: ReportTemplate) => {
     try {
       const hydrated = hydrateOrderForReport(ord);
-      await downloadOrderPdf(hydrated, overrideTemplate || getActiveReportTemplate(hydrated));
+      await downloadOrderPdf(hydrated, overrideTemplate || getActiveReportTemplate(hydrated), signatures);
     } catch {
       showToast('Não foi possível gerar o PDF do laudo no momento.');
     }
@@ -782,7 +791,11 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     const hydrated = hydrateOrderForReport(ord);
     let pdfBase64: string | undefined;
     try {
-      const { base64 } = await generateOrderPdfBlob(hydrated, getActiveReportTemplate(hydrated));
+      const { base64 } = await generateOrderPdfBlob(
+        hydrated,
+        getActiveReportTemplate(hydrated),
+        signatures
+      );
       pdfBase64 = base64;
     } catch {
       pdfBase64 = undefined;
@@ -1188,7 +1201,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
   const loadAllData = async () => {
     const isAdminUser = user?.role === 'admin';
-    const [exList, ptList, refList, tplList, vetList, patList, ordList, opData, finData] = await Promise.all([
+    const [exList, ptList, refList, tplList, vetList, patList, ordList, opData, finData, sigList] = await Promise.all([
       api.getExams(),
       isAdminUser ? api.getPriceTables().catch(() => []) : Promise.resolve([]),
       api.getExamReferences(),
@@ -1198,8 +1211,10 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       api.getOrders(),
       api.getOperationalDashboard(),
       isAdminUser ? api.getFinancialDashboard().catch(() => null) : Promise.resolve(null),
+      signaturesApi.list().catch(() => []),
     ]);
     setExams(exList);
+    setSignatures(sigList);
     setPriceTables(ptList);
     if (ptList.length > 0) {
       const initialActiveId = resolveFirstActivePriceTableId(ptList, orderDate || getTodayIsoDate());
@@ -1250,6 +1265,35 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     }
   }, [user]);
 
+  const resolveInitialRichHtml = (
+    target: NonNullable<Order['results']>[number]
+  ): string => {
+    const savedRich = String(
+      target.rich_report_html || target.dynamic_content?.__rich_report_html__ || ''
+    ).trim();
+    if (savedRich) return savedRich;
+    const examMeta = exams.find((e) => e.id === target.exam_id) || target.exam;
+    const hasSavedFields = Object.entries(target.dynamic_content || {}).some(
+      ([k, v]) => !k.startsWith('__') && v !== undefined && v !== null && String(v).trim() !== ''
+    );
+    const hasConfiguredFields = Boolean(
+      (examMeta?.input_fields && examMeta.input_fields.length > 0) ||
+      (target.input_fields && target.input_fields.length > 0)
+    );
+    const shouldAutoPrefill =
+      examMeta?.report_mode === 'rich_text' ||
+      (!hasConfiguredFields && examMeta?.report_mode !== 'hybrid');
+    if (
+      !hasSavedFields &&
+      shouldAutoPrefill &&
+      examMeta?.default_report_html &&
+      examMeta.default_report_html.trim()
+    ) {
+      return examMeta.default_report_html;
+    }
+    return '';
+  };
+
   const currentOrder = orders.find((o) => o.id === selectedOrderId) || orders[0];
   useEffect(() => {
     if (currentOrder && currentOrder.results && currentOrder.results.length > 0) {
@@ -1258,18 +1302,26 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         ? currentOrder.results.find((r) => r.id === selectedResultId)!
         : currentOrder.results[0];
       setSelectedResultId(target.id);
-      setDynamicValues(target.dynamic_content || {});
+      const cleanDyn: Record<string, any> = {};
+      Object.entries(target.dynamic_content || {}).forEach(([k, v]) => {
+        if (!k.startsWith('__')) cleanDyn[k] = v;
+      });
+      setDynamicValues(cleanDyn);
+      setRichReportHtml(resolveInitialRichHtml(target));
       setAttachments(target.attachments || []);
     }
-  }, [selectedOrderId, orders]);
+  }, [selectedOrderId, orders, exams]);
 
   const handleSelectResultItem = (resId: string) => {
     setSelectedResultId(resId);
-    setCustomParamName('');
-    setCustomParamValue('');
     const item = currentOrder?.results?.find((r) => r.id === resId);
     if (item) {
-      setDynamicValues(item.dynamic_content || {});
+      const cleanDyn: Record<string, any> = {};
+      Object.entries(item.dynamic_content || {}).forEach(([k, v]) => {
+        if (!k.startsWith('__')) cleanDyn[k] = v;
+      });
+      setDynamicValues(cleanDyn);
+      setRichReportHtml(resolveInitialRichHtml(item));
       setAttachments(item.attachments || []);
     }
   };
@@ -1528,13 +1580,6 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const currentResultItem = currentOrder?.results?.find((r) => r.id === selectedResultId);
   const currentExamMeta =
     exams.find((e) => e.id === currentResultItem?.exam_id) || currentResultItem?.exam;
-  const dynamicFieldsToRender: ExamInputField[] = [
-    ...((currentExamMeta?.input_fields && currentExamMeta.input_fields.length > 0
-      ? currentExamMeta.input_fields
-      : currentResultItem?.input_fields && currentResultItem.input_fields.length > 0
-        ? currentResultItem.input_fields
-        : currentResultItem?.exam?.input_fields) || []),
-  ].sort((a, b) => (a.display_order ?? 999) - (b.display_order ?? 999));
 
   const matchedRefForCurrentResult =
     currentOrder && currentResultItem?.exam_id
@@ -1547,10 +1592,18 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         )
       : null;
 
+  const normalizeRichHtmlForSave = (html: string): string | null => {
+    const trimmed = String(html || '').trim();
+    const visibleText = trimmed.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, '').trim();
+    return visibleText ? trimmed : null;
+  };
+
   const handleSaveResultDraft = async () => {
     if (!currentOrder || !currentResultItem) return;
+    const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
     await api.saveExamResult(currentOrder.id, currentResultItem.id, {
       dynamic_content: sanitizeDynamicContent(dynamicValues),
+      rich_report_html: normalizedRich,
       attachments,
       reference_snapshot:
         matchedRefForCurrentResult?.reference_text_content ||
@@ -1564,6 +1617,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (!currentOrder) return;
     const currentId = currentResultItem?.id;
     const cleanedDynamicValues = sanitizeDynamicContent(dynamicValues);
+    const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
     const resolvedRefSnapshot =
       matchedRefForCurrentResult?.reference_text_content ||
       currentResultItem?.reference_snapshot;
@@ -1571,6 +1625,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (currentResultItem) {
       await api.saveExamResult(currentOrder.id, currentResultItem.id, {
         dynamic_content: cleanedDynamicValues,
+        rich_report_html: normalizedRich,
         attachments,
         reference_snapshot: resolvedRefSnapshot,
       });
@@ -1589,6 +1644,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       {
         resultId: currentId,
         dynamicValues: cleanedDynamicValues,
+        richReportHtml: normalizedRich || '',
         attachments,
       }
     );
@@ -1608,7 +1664,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
     let pdfBase64: string | undefined;
     try {
-      const { base64 } = await generateOrderPdfBlob(orderSnapshotForPdf, activeTemplate);
+      const { base64 } = await generateOrderPdfBlob(orderSnapshotForPdf, activeTemplate, signatures);
       pdfBase64 = base64;
     } catch {
       pdfBase64 = undefined;
@@ -1630,7 +1686,12 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (options?.advanceToNext && nextPending) {
       setSelectedOrderId(released.id);
       setSelectedResultId(nextPending.id);
-      setDynamicValues(nextPending.dynamic_content || {});
+      const nextCleanDyn: Record<string, any> = {};
+      Object.entries(nextPending.dynamic_content || {}).forEach(([k, v]) => {
+        if (!k.startsWith('__')) nextCleanDyn[k] = v;
+      });
+      setDynamicValues(nextCleanDyn);
+      setRichReportHtml(resolveInitialRichHtml(nextPending));
       setAttachments(nextPending.attachments || []);
       const nextMeta = getOrderResultMeta(nextPending);
       const remainingCount = releasedResults.filter((r) => !r.released_at).length;
@@ -5183,646 +5244,56 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       })()}
 
       {activeTab === 'launch' && launchSubView === 'editor' && currentOrder && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
-          <div className="lg:col-span-6 min-w-0 overflow-hidden bg-white rounded-[24px] p-4 sm:p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <button
-                  type="button"
-                  onClick={handleGoBack}
-                  className="mb-2 px-3 py-1 rounded-full bg-[#f5f5f7] hover:bg-[#e5e5ea] text-[#1d1d1f] text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer"
-                >
-                  ← Voltar para Tela Anterior
-                </button>
-                <span className="block text-[12px] uppercase text-[#86868b]">Bancada Biomédica</span>
-                <h2 className="font-display text-[20px] sm:text-[24px] font-semibold text-[#1d1d1f]">
-                  Lançamento Dinâmico de Resultados
-                </h2>
-              </div>
-              <div className="w-full sm:w-[360px]">
-                <SearchableSelectField
-                  modalTitle="Selecionar Atendimento / Protocolo"
-                  modalSubtitle="Pesquise por código do protocolo, nome do animal, tutor ou veterinário"
-                  searchPlaceholder="Ex: VET-2026-0001, Thor, Marcelo..."
-                  items={orders}
-                  value={currentOrder.id}
-                  getId={(o) => o.id}
-                  getPrimaryLabel={(o) =>
-                    `${o.protocol_code} — ${o.patient?.name || 'Paciente'} (${o.patient?.species || ''})`
-                  }
-                  getSecondaryLabel={(o) =>
-                    `Tutor: ${o.patient?.tutor_name || 'N/D'} • Vet: ${o.vet?.name || 'N/D'}`
-                  }
-                  getBadge={(o) => o.status}
-                  getSearchText={(o) =>
-                    `${o.protocol_code} ${o.patient?.name || ''} ${o.patient?.species || ''} ${o.patient?.tutor_name || ''
-                    } ${o.vet?.name || ''} ${o.status}`
-                  }
-                  filterChips={[
-                    { id: 'pending', label: 'Pendentes', predicate: (o) => o.status === 'pendente' },
-                    { id: 'analyzing', label: 'Em Análise', predicate: (o) => o.status === 'em_analise' },
-                    { id: 'done', label: 'Concluídos', predicate: (o) => o.status === 'concluido' },
-                  ]}
-                  onChange={(id) => setSelectedOrderId(id)}
-                  compact
-                />
-              </div>
-            </div>
-
-            {(() => {
-              const allResults = currentOrder.results || [];
-              const completedCount = allResults.filter((r) => Boolean(r.released_at)).length;
-              const pendingOthersCount = allResults.filter(
-                (r) => r.id !== currentResultItem?.id && !r.released_at
-              ).length;
-              return (
-                <div className="space-y-2">
-                  {allResults.length > 1 && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#f5f8fc] border border-[#0071e3]/15 text-[11px]">
-                      <span className="font-semibold text-[#0b2240]">
-                        Progresso do atendimento {currentOrder.protocol_code}:{' '}
-                        <span className="text-[#0071e3]">
-                          {completedCount}/{allResults.length} concluído{completedCount === 1 ? '' : 's'}
-                        </span>
-                      </span>
-                      <span className="text-[#5b6675]">
-                        {pendingOthersCount > 0
-                          ? `${pendingOthersCount} outro${pendingOthersCount > 1 ? 's' : ''} exame${pendingOthersCount > 1 ? 's' : ''} aguardando lançamento`
-                          : currentResultItem?.released_at
-                            ? 'Todos os exames deste atendimento já foram lançados'
-                            : 'Último exame pendente — ao concluir, o atendimento será finalizado'}
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex flex-wrap gap-1.5">
-                    {allResults.map((r) => {
-                      const fallbackExam = exams.find((e) => e.id === r.exam_id);
-                      const examCode = r.exam_code || fallbackExam?.code || 'EXAME';
-                      const examName = r.exam_name || fallbackExam?.name || '';
-                      const isReleased = Boolean(r.released_at);
-                      const isActive = currentResultItem?.id === r.id;
-                      return (
-                        <button
-                          key={r.id}
-                          type="button"
-                          onClick={() => handleSelectResultItem(r.id)}
-                          title={`[${examCode}] ${examName}`}
-                          className={`px-3 py-1.5 rounded-full text-[11.5px] font-semibold transition text-left inline-flex items-center gap-1.5 max-w-full cursor-pointer ${
-                            isActive
-                              ? 'bg-[#0071e3] text-white'
-                              : isReleased
-                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
-                                : 'bg-[#f5f5f7] text-[#1d1d1f] hover:bg-[#e8e8ed]'
-                          }`}
-                        >
-                          {isReleased && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
-                          <span className="truncate max-w-[260px]">
-                            [{examCode}] {examName}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })()}
-
-            {(() => {
-              const effectiveRefRaw =
-                matchedRefForCurrentResult?.reference_text_content ||
-                currentResultItem?.reference_snapshot ||
-                '';
-              const isRichHtmlRef = /<[a-z][\s\S]*>/i.test(effectiveRefRaw);
-              const plainRefSummary = !isRichHtmlRef
-                ? decodeHtmlEntities(effectiveRefRaw).replace(/\s+/g, ' ').trim()
-                : '';
-
-              return (
-                <div className="p-3.5 rounded-2xl bg-[#f5f5f7] border border-[#e8e8ed] space-y-1.5 text-[11px] overflow-hidden">
-                  <div className="font-semibold text-[#1d1d1f] flex items-start sm:items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[#0071e3] shrink-0 mt-0.5 sm:mt-0" />
-                    <span className="min-w-0 break-words">
-                      Valor de Referência Cruzado Automaticamente ({currentOrder.patient?.species}, Sexo{' '}
-                      {currentOrder.patient?.gender}, Idade:{' '}
-                      {formatAgeLabel(currentOrder.patient?.age_days, currentOrder.patient?.birth_date)})
-                    </span>
-                  </div>
-                  {isRichHtmlRef ? (
-                    <p className="text-[#5b6675] leading-snug break-words">
-                      Tabela/layout de referência formatado vinculado automaticamente para este perfil —
-                      exibido integralmente no <strong>Preview ao Vivo</strong> e no <strong>PDF</strong>.
-                    </p>
-                  ) : plainRefSummary ? (
-                    <p className="text-[#5b6675] leading-snug break-words line-clamp-3">
-                      {plainRefSummary}
-                    </p>
-                  ) : (
-                    <p className="text-[#707070] leading-snug">
-                      Referência clínica padrão para a espécie e faixa etária (aplicada no Preview ao Vivo e no PDF).
-                    </p>
-                  )}
-                </div>
-              );
-            })()}
-
-            {(() => {
-              const effectiveRefRaw =
-                matchedRefForCurrentResult?.reference_text_content ||
-                currentResultItem?.reference_snapshot ||
-                '';
-              const configuredFieldNames = new Set(dynamicFieldsToRender.map((f) => f.field_name));
-              const extraDynamicKeys = Object.keys(dynamicValues).filter(
-                (k) => !configuredFieldNames.has(k)
-              );
-
-              const handleAddCustomParam = () => {
-                const name = customParamName.trim();
-                if (!name) return;
-                setDynamicValues({
-                  ...dynamicValues,
-                  [name]: customParamValue,
-                });
-                setCustomParamName('');
-                setCustomParamValue('');
-              };
-
-              const handleRemoveExtraParam = (keyToRemove: string) => {
-                const next = { ...dynamicValues };
-                delete next[keyToRemove];
-                setDynamicValues(next);
-              };
-
-              return (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#86868b]">
-                      Parâmetros de Entrada de [
-                      {currentResultItem?.exam_code ||
-                        exams.find((e) => e.id === currentResultItem?.exam_id)?.code ||
-                        currentResultItem?.exam_name ||
-                        'Exame'}
-                      ]:
-                    </h3>
-                    <span className="text-[11px] text-[#86868b] shrink-0">
-                      {dynamicFieldsToRender.length > 0
-                        ? `${dynamicFieldsToRender.length} parâmetro(s) configurado(s)`
-                        : `${extraDynamicKeys.length} parâmetro(s) livre(s)`}
-                    </span>
-                  </div>
-
-                  {dynamicFieldsToRender.length > 0 ? (
-                    <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
-                      {dynamicFieldsToRender.map((fld) => {
-                        const val = dynamicValues[fld.field_name] ?? '';
-                        const isWideField =
-                          fld.field_type === 'text' || fld.field_type === 'textarea';
-                        const rawSideRef = effectiveRefRaw
-                          ? resolveSideBySideReference(
-                              fld.field_name,
-                              fld.field_label || fld.field_name,
-                              effectiveRefRaw
-                            )
-                          : '';
-                        const conciseRefHint =
-                          rawSideRef &&
-                          rawSideRef !== '—' &&
-                          !rawSideRef.includes('|') &&
-                          rawSideRef.length <= 72
-                            ? rawSideRef
-                            : '';
-
-                        return (
-                          <div
-                            key={fld.id || fld.field_name}
-                            className={`min-w-0 ${
-                              isWideField ? 'col-span-1 xs:col-span-2 sm:col-span-3' : ''
-                            }`}
-                          >
-                            <label
-                              className="block text-[11px] font-semibold text-[#5b6675] mb-1 truncate"
-                              title={fld.field_label || fld.field_name}
-                            >
-                              {fld.field_label || fld.field_name}{' '}
-                              {fld.unit && (
-                                <span className="text-[#1d1d1f] font-mono font-normal">
-                                  ({fld.unit})
-                                </span>
-                              )}
-                              {fld.is_required && <span className="text-[#0071e3] ml-0.5">*</span>}
-                            </label>
-
-                            {fld.field_type === 'select' ? (
-                              <select
-                                value={val}
-                                onChange={(e) =>
-                                  setDynamicValues({
-                                    ...dynamicValues,
-                                    [fld.field_name]: e.target.value,
-                                  })
-                                }
-                                className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[12px] text-[#1d1d1f] transition"
-                              >
-                                <option value="">Selecione...</option>
-                                {(fld.options || []).map((opt) => (
-                                  <option key={opt} value={opt}>
-                                    {opt}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : fld.field_type === 'number' ? (
-                              <input
-                                type="number"
-                                step="any"
-                                value={val}
-                                onChange={(e) =>
-                                  setDynamicValues({
-                                    ...dynamicValues,
-                                    [fld.field_name]: e.target.value,
-                                  })
-                                }
-                                placeholder={fld.unit ? `Ex: ${fld.unit}` : 'Valor'}
-                                className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none font-mono text-[13px] font-semibold text-[#1d1d1f] transition"
-                              />
-                            ) : fld.field_type === 'textarea' ? (
-                              <textarea
-                                rows={3}
-                                value={val}
-                                onChange={(e) =>
-                                  setDynamicValues({
-                                    ...dynamicValues,
-                                    [fld.field_name]: e.target.value,
-                                  })
-                                }
-                                placeholder="Descreva os achados laboratoriais..."
-                                className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
-                              />
-                            ) : (
-                              <input
-                                type="text"
-                                value={val}
-                                onChange={(e) =>
-                                  setDynamicValues({
-                                    ...dynamicValues,
-                                    [fld.field_name]: e.target.value,
-                                  })
-                                }
-                                placeholder="Descreva o achado laboratorial..."
-                                className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
-                              />
-                            )}
-                            {conciseRefHint && (
-                              <p
-                                className="mt-1 text-[10px] text-[#707070] truncate"
-                                title={`Referência: ${conciseRefHint}`}
-                              >
-                                Ref: {conciseRefHint}
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      <p className="text-[11px] text-[#5b6675] bg-[#f5f8fc] border border-[#0071e3]/15 rounded-xl px-3 py-2">
-                        Este exame não possui campos estruturados cadastrados. Digite o resultado abaixo ou adicione parâmetros livres:
-                      </p>
-
-                      {(extraDynamicKeys.filter((k) => k !== 'Resultado').length === 0 ||
-                        Object.prototype.hasOwnProperty.call(dynamicValues, 'Resultado')) && (
-                        <div>
-                          <label className="block text-[11px] font-semibold text-[#5b6675] mb-1">
-                            Resultado do Exame
-                          </label>
-                          <textarea
-                            rows={3}
-                            value={dynamicValues['Resultado'] ?? ''}
-                            onChange={(e) =>
-                              setDynamicValues({
-                                ...dynamicValues,
-                                Resultado: e.target.value,
-                              })
-                            }
-                            placeholder="Digite o resultado ou achado técnico do exame..."
-                            className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {(dynamicFieldsToRender.length > 0
-                    ? extraDynamicKeys
-                    : extraDynamicKeys.filter((k) => k !== 'Resultado')
-                  ).length > 0 && (
-                    <div className="space-y-2 pt-1">
-                      {dynamicFieldsToRender.length > 0 && (
-                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#86868b]">
-                          Parâmetros Adicionais
-                        </div>
-                      )}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        {(dynamicFieldsToRender.length > 0
-                          ? extraDynamicKeys
-                          : extraDynamicKeys.filter((k) => k !== 'Resultado')
-                        ).map((extraKey) => (
-                          <div key={extraKey} className="min-w-0">
-                            <div className="flex items-center justify-between gap-1 mb-1">
-                              <label
-                                className="block text-[11px] font-semibold text-[#5b6675] truncate"
-                                title={extraKey}
-                              >
-                                {extraKey}
-                              </label>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveExtraParam(extraKey)}
-                                className="text-[10px] text-[#86868b] hover:text-rose-600 cursor-pointer shrink-0"
-                                title="Remover parâmetro"
-                              >
-                                Remover
-                              </button>
-                            </div>
-                            <input
-                              type="text"
-                              value={dynamicValues[extraKey] ?? ''}
-                              onChange={(e) =>
-                                setDynamicValues({
-                                  ...dynamicValues,
-                                  [extraKey]: e.target.value,
-                                })
-                              }
-                              placeholder="Digite o valor..."
-                              className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {dynamicFieldsToRender.length === 0 && (
-                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                      <input
-                        type="text"
-                        value={customParamName}
-                        onChange={(e) => setCustomParamName(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            handleAddCustomParam();
-                          }
-                        }}
-                        placeholder="Nome do parâmetro (ex: Creatinina)"
-                        className="flex-1 h-9 px-3 rounded-xl bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
-                      />
-                      <input
-                        type="text"
-                        value={customParamValue}
-                        onChange={(e) => setCustomParamValue(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            handleAddCustomParam();
-                          }
-                        }}
-                        placeholder="Valor (ex: 1,2 mg/dL)"
-                        className="flex-1 h-9 px-3 rounded-xl bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleAddCustomParam}
-                        className="h-9 px-3.5 rounded-xl bg-[#1d1d1f] hover:bg-[#333336] text-white text-[12px] font-semibold cursor-pointer shrink-0 transition"
-                      >
-                        + Parâmetro
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            <div className="pt-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-[12px] uppercase tracking-wider text-[#86868b] flex items-center gap-1.5">
-                  <Paperclip className="w-4 h-4 text-[#1d1d1f]" />
-                  Anexos Complementares (Ultrassom, Lâminas ou PDFs)
-                </h3>
-                <label className="px-4 py-1.5 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] text-[12px] cursor-pointer">
-                  + Upload de Arquivo Local
-                  <input
-                    type="file"
-                    accept="image/*,.pdf"
-                    onChange={handleFileUploadAttachment}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={newAttachmentName}
-                  onChange={(e) => setNewAttachmentName(e.target.value)}
-                  placeholder="Nome do anexo (ex: Ultrassom_Abdominal.pdf)"
-                  className="flex-1 px-4 py-2 rounded-[18px] bg-[#f5f5f7] text-[12px]"
-                />
-                <input
-                  type="text"
-                  value={newAttachmentUrl}
-                  onChange={(e) => setNewAttachmentUrl(e.target.value)}
-                  placeholder="URL ou caminho do documento"
-                  className="flex-1 px-4 py-2 rounded-[18px] bg-[#f5f5f7] text-[12px]"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!newAttachmentName.trim()) return;
-                    setAttachments((prev) => [
-                      ...prev,
-                      {
-                        id: `att-${Date.now()}`,
-                        name: newAttachmentName.trim(),
-                        type: newAttachmentName.toLowerCase().endsWith('.pdf') ? 'pdf' : 'image',
-                        url:
-                          newAttachmentUrl.trim() ||
-                          'https://vetlifelab.com.br/anexos/documento-complementar.pdf',
-                        uploaded_at: new Date().toISOString(),
-                      },
-                    ]);
-                    setNewAttachmentName('');
-                    setNewAttachmentUrl('');
-                  }}
-                  className="px-4 py-2 rounded-[980px] bg-[#1d1d1f] text-white text-[12px]"
-                >
-                  Adicionar
-                </button>
-              </div>
-
-              {attachments.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {attachments.map((att) => (
-                    <span
-                      key={att.id}
-                      className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-[999px] bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
-                    >
-                      <Paperclip className="w-3.5 h-3.5" />
-                      {att.name}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                        }
-                        className="text-[#707070] hover:text-[#1d1d1f] font-bold"
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {(() => {
-              const allResults = currentOrder.results || [];
-              const nextPendingExam = allResults.find(
-                (r) => r.id !== currentResultItem?.id && !r.released_at
-              );
-              const hasMoreExamsToLaunch = Boolean(nextPendingExam);
-
-              return (
-                <div className="pt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={handleSaveResultDraft}
-                    className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] border border-[#1d1d1f] text-[#1d1d1f] text-[12px] font-semibold hover:bg-[#1d1d1f] hover:text-white transition inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Clock className="w-3.5 h-3.5 shrink-0" />
-                    <span>Salvar Rascunho</span>
-                  </button>
-
-                  {hasMoreExamsToLaunch ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handleReleaseReport({ advanceToNext: true })}
-                        className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 hover:opacity-95 transition cursor-pointer"
-                      >
-                        <Send className="w-3.5 h-3.5 shrink-0" />
-                        <span>Concluir e Lançar Próximo Exame</span>
-                        <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleReleaseReport({ advanceToNext: false })}
-                        className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] text-[12px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>Concluir Exame e Voltar</span>
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleReleaseReport({ advanceToNext: false })}
-                      className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 hover:opacity-95 transition cursor-pointer"
-                    >
-                      <Send className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        {allResults.length > 1
-                          ? 'Finalizar Último Exame e Concluir Atendimento'
-                          : 'Finalizar e Concluir Atendimento'}
-                      </span>
-                    </button>
-                  )}
-
-                  {currentOrder.status === 'concluido' && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleDownloadOrderPdf(
-                            hydrateOrderForReport(currentOrder, {
-                              resultId: currentResultItem?.id,
-                              dynamicValues,
-                              attachments,
-                            }),
-                            templates.find((t) => t.id === selectedTemplateId) ||
-                              getActiveReportTemplate(currentOrder)
-                          )
-                        }
-                        className="flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <FileDown className="w-3.5 h-3.5 shrink-0" />
-                        <span>Baixar PDF</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSendOrderWhatsApp(currentOrder)}
-                        title="Enviar laudo por WhatsApp para o veterinário"
-                        className="flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <MessageCircle className="w-3.5 h-3.5 shrink-0" />
-                        <span>Enviar por Whats</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSendOrderEmail(currentOrder)}
-                        title="Enviar laudo por e-mail para o veterinário"
-                        className="flex-1 sm:flex-initial justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] hover:bg-[#0062c4] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Mail className="w-3.5 h-3.5 shrink-0" />
-                        <span>Enviar por E-mail</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
-
-          <div className="lg:col-span-6 min-w-0 bg-white rounded-[24px] p-4 sm:p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display text-[19px] sm:text-[21px] font-semibold text-[#1d1d1f]">
-                  Preview ao Vivo do Laudo
-                </h3>
-                <p className="text-[12px] text-[#707070]">
-                  Renderizado com tags dinâmicas do modelo selecionado
-                </p>
-              </div>
-              <div className="w-full sm:w-64">
-                <SearchableSelectField
-                  modalTitle="Selecionar Modelo de Laudo"
-                  searchPlaceholder="Buscar modelo por nome..."
-                  items={templates}
-                  value={selectedTemplateId}
-                  getId={(t) => t.id}
-                  getPrimaryLabel={(t) => t.name}
-                  getSearchText={(t) => t.name}
-                  onChange={(id) => setSelectedTemplateId(id)}
-                  compact
-                />
-              </div>
-            </div>
-
-            <div className="bg-[#f8fafc] border border-slate-200 p-3 sm:p-4 rounded-[20px] sm:rounded-[22px] max-h-[640px] overflow-y-auto overflow-x-hidden">
-              <div
-                className="vetlife-live-preview w-full max-w-full overflow-hidden box-border bg-white rounded-2xl p-3.5 sm:p-5 shadow-sm border border-slate-100 text-[12px] sm:text-[13px]"
-                dangerouslySetInnerHTML={{
-                  __html: renderReportHtmlWithDynamicTags(
-                    templates.find((t) => t.id === selectedTemplateId) || templates[0],
-                    hydrateOrderForReport(currentOrder, {
-                      resultId: currentResultItem?.id,
-                      dynamicValues,
-                      attachments,
-                    })
-                  ),
-                }}
-              />
-            </div>
-          </div>
-        </div>
+        <LaudoEditorPanel
+          orders={orders}
+          currentOrder={currentOrder}
+          exams={exams}
+          templates={templates}
+          signatures={signatures}
+          selectedResultId={selectedResultId}
+          selectedTemplateId={selectedTemplateId}
+          dynamicValues={dynamicValues}
+          richReportHtml={richReportHtml}
+          attachments={attachments}
+          matchedRefForCurrentResult={matchedRefForCurrentResult}
+          onGoBack={handleGoBack}
+          onSelectOrder={(id) => setSelectedOrderId(id)}
+          onSelectResult={handleSelectResultItem}
+          onSelectTemplate={(id) => setSelectedTemplateId(id)}
+          onDynamicValuesChange={setDynamicValues}
+          onRichReportHtmlChange={setRichReportHtml}
+          onAttachmentsChange={setAttachments}
+          onFileUploadAttachment={handleFileUploadAttachment}
+          onSaveDraft={handleSaveResultDraft}
+          onReleaseReport={handleReleaseReport}
+          onDownloadPdf={() => {
+            const activeTpl =
+              templates.find((t) => t.id === selectedTemplateId) ||
+              getActiveReportTemplate(currentOrder);
+            const liveHydrated = hydrateOrderForReport(currentOrder, {
+              resultId: currentResultItem?.id,
+              dynamicValues,
+              richReportHtml,
+              attachments,
+            });
+            void downloadOrderPdf(liveHydrated, activeTpl, signatures);
+          }}
+          onPrintReport={() => {
+            const activeTpl =
+              templates.find((t) => t.id === selectedTemplateId) ||
+              getActiveReportTemplate(currentOrder);
+            const liveHydrated = hydrateOrderForReport(currentOrder, {
+              resultId: currentResultItem?.id,
+              dynamicValues,
+              richReportHtml,
+              attachments,
+            });
+            printFormattedReportWindow(liveHydrated, activeTpl, signatures);
+          }}
+          onSendWhatsApp={() => void handleSendOrderWhatsApp(currentOrder)}
+          onSendEmail={() => void handleSendOrderEmail(currentOrder)}
+          hydrateOrderForReport={hydrateOrderForReport}
+        />
       )}
 
       {/* =====================================================================
@@ -7117,6 +6588,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                     '{{resultados}}',
                     '{{referencias}}',
                     '{{observacoes}}',
+                    '{{assinaturas}}',
                   ].map((tag) => (
                     <button
                       key={tag}
@@ -7297,8 +6769,9 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                                       'Eritrócitos: 5,5 a 8,5 milhões/mm³ | Hemoglobina: 12,0 a 18,0 g/dL | Hematócrito: 37 a 55% | Leucócitos: 6.000 a 17.000 /mm³',
                                   },
                                 ],
-                              }
-                          )
+                              },
+                              signatures
+                            )
                           : `<div style="font-family:Inter,system-ui,sans-serif;color:#0f172a;line-height:1.5;"><div>${editingTemplate.header_html || ''}</div><div style="margin:14px 0;">${editingTemplate.body_template || ''}</div><div>${editingTemplate.footer_html || ''}</div></div>`,
                       }}
                     />
@@ -7332,6 +6805,10 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                 </button>
               </div>
             </form>
+          )}
+
+          {settingsTab === 'signatures' && (
+            <SignaturesManager onSignaturesChange={setSignatures} />
           )}
 
           {settingsTab === 'users' && (

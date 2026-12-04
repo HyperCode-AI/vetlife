@@ -71,6 +71,8 @@ export class ExamUseCases {
     label_qty?: number;
     label_templates?: ExamLabelTemplate[];
     reference_template_id?: string | null;
+    default_report_html?: string | null;
+    report_mode?: Exam['report_mode'];
     base_price?: number;
     price?: number;
     input_fields?: Array<Partial<ExamInputField> & { field_name: string }>;
@@ -139,6 +141,8 @@ export class ExamUseCases {
       label_qty: resolvedLabelQty,
       label_templates: normalizedTemplates,
       reference_template_id: input.reference_template_id || '',
+      default_report_html: input.default_report_html ?? null,
+      report_mode: input.report_mode || 'structured',
       base_price: resolvedPrice,
       price: resolvedPrice,
       input_fields: normalizedFields,

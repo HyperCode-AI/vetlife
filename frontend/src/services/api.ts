@@ -15,7 +15,10 @@ import {
   OperationalStats,
   FinancialStats,
   ExamAttachment,
+  ExamResultItem,
 } from '../types';
+import { Signature } from './signaturesApi';
+import { buildSignaturesHtml } from '../utils/signatureBlock';
 
 const API_BASE = (import.meta as any).env?.VITE_API_URL || '/api/v1';
 
@@ -497,21 +500,8 @@ export const DEFAULT_MERGED_REPORT_TEMPLATE: Pick<
   </div>
 </div>`,
   footer_html: `<div style="font-family:Arial,Helvetica,sans-serif;color:#334155;margin-top:18px;">
-  <table style="width:100%;border-collapse:collapse;margin-bottom:12px;">
-    <tr>
-      <td style="width:50%;text-align:center;padding:8px 16px;vertical-align:bottom;">
-        <div style="border-top:1px solid #0b2240;width:82%;margin:20px auto 5px auto;"></div>
-        <div style="font-size:11px;font-weight:800;color:#0b2240;">Dra. Kerollyn Isabela M. P. Silva</div>
-        <div style="font-size:9.5px;color:#475569;">Biomédica Patologista Clínica • CRBM: 50555</div>
-      </td>
-      <td style="width:50%;text-align:center;padding:8px 16px;vertical-align:bottom;">
-        <div style="border-top:1px solid #0b2240;width:82%;margin:20px auto 5px auto;"></div>
-        <div style="font-size:11px;font-weight:800;color:#0b2240;">Dra. Maysa Barbosa de Almeida</div>
-        <div style="font-size:9.5px;color:#475569;">Médica Veterinária • Responsável Técnica</div>
-      </td>
-    </tr>
-  </table>
-  <div style="height:2px;background:#118a8a;margin-bottom:8px;"></div>
+  {{assinaturas}}
+  <div style="height:2px;background:#118a8a;margin-top:10px;margin-bottom:8px;"></div>
   <table style="width:100%;border-collapse:collapse;background:#f0f8f8;border:1px solid #cbd5e1;font-size:9.5px;color:#334155;">
     <tr>
       <td style="width:36%;padding:7px 10px;border-right:1px solid #cbd5e1;vertical-align:top;">
@@ -567,9 +557,304 @@ export function formatReferenceLinesHtml(raw: string): string {
   return lines.map(escapeHtmlText).join('<br/>');
 }
 
+export function parseBrNumber(val: unknown): number | null {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const raw = String(val ?? '').trim();
+  if (!raw) return null;
+  let cleaned = raw.replace(/\s+/g, '');
+  if (cleaned.includes('.') && cleaned.includes(',')) {
+    cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (cleaned.includes(',')) {
+    cleaned = cleaned.replace(',', '.');
+  } else if (/^\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, '');
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function formatBrInteger(val: number): string {
+  return Math.round(val).toLocaleString('pt-BR');
+}
+
+export function isHemogramaExam(code?: string, name?: string): boolean {
+  const normCode = String(code || '').trim().toUpperCase();
+  const normName = String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return (
+    normCode === '057' ||
+    normCode === '200' ||
+    normCode === 'HEMO-01' ||
+    normName.includes('hemograma')
+  );
+}
+
+function normalizeFieldKey(k: string): string {
+  return String(k || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+export function renderHemogramaResultHtml(
+  res: ExamResultItem,
+  entries: Array<[string, any]>
+): string {
+  const fields = res.input_fields || res.exam?.input_fields || [];
+  const consumedKeys = new Set<string>();
+
+  const findEntry = (aliases: string[]): { key: string; value: string; unit?: string } | null => {
+    for (const [k, v] of entries) {
+      if (consumedKeys.has(k)) continue;
+      const nk = normalizeFieldKey(k);
+      const fieldMeta = fields.find((f) => f.field_name === k);
+      const nl = fieldMeta?.field_label ? normalizeFieldKey(fieldMeta.field_label) : '';
+      if (aliases.some((alias) => nk === alias || nl === alias)) {
+        consumedKeys.add(k);
+        return { key: k, value: String(v), unit: fieldMeta?.unit };
+      }
+    }
+    return null;
+  };
+
+  const examTitle = (res.exam_name || res.exam?.name || 'HEMOGRAMA COMPLETO').toUpperCase();
+
+  const eritroItems: Array<{ label: string; aliases: string[]; defaultUnit: string }> = [
+    { label: 'Hemácias', aliases: ['hemacias', 'eritrocitos', 'eritrocitos_hemacias', 'hemacia', 'eritrocito'], defaultUnit: '/mm³' },
+    { label: 'Hemoglobina', aliases: ['hemoglobina', 'hb'], defaultUnit: 'g/dL' },
+    { label: 'Hematócrito', aliases: ['hematocrito', 'hematocrito_vg', 'ht', 'vg'], defaultUnit: '%' },
+    { label: 'V.C.M.', aliases: ['vcm', 'v_c_m'], defaultUnit: 'fL' },
+    { label: 'H.C.M', aliases: ['hcm', 'h_c_m'], defaultUnit: 'Pg' },
+    { label: 'C.H.C.M.', aliases: ['chcm', 'c_h_c_m'], defaultUnit: '%' },
+  ];
+
+  const eritroRows: string[] = [];
+  for (const item of eritroItems) {
+    const found = findEntry(item.aliases);
+    if (found && found.value.trim() !== '') {
+      const unit = found.unit || item.defaultUnit;
+      eritroRows.push(`<tr>
+        <td style="padding:2px 8px 2px 14px;width:40%;color:#0f172a;font-size:12px;">${escapeHtmlText(item.label)}</td>
+        <td style="padding:2px 8px;width:24%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(found.value)}</td>
+        <td style="padding:2px 8px;width:36%;color:#334155;font-size:11.5px;">${escapeHtmlText(unit)}</td>
+      </tr>`);
+    }
+  }
+
+  const eritroNote = findEntry([
+    'observacao_eritrograma',
+    'obs_eritrograma',
+    'nota_eritrograma',
+    'eritrograma_obs',
+    'morfologia_eritrocitaria',
+    'morfologia_celular',
+    'observacoes_morfologicas_da_lamina',
+  ]);
+
+  const plaquetas = findEntry(['plaquetas', 'contagem_plaquetas', 'contagem_de_plaquetas']);
+
+  const leucoTotal = findEntry(['leucocitos_totais', 'leucocitos', 'leucocitos_total']);
+  const leucoTotalNum = leucoTotal ? parseBrNumber(leucoTotal.value) : null;
+
+  const leucoDiffs: Array<{ label: string; pctAliases: string[]; absAliases: string[] }> = [
+    { label: 'Bastonetes', pctAliases: ['bastonetes_pct', 'bastonetes_rel', 'bastonetes'], absAliases: ['bastonetes_abs', 'bastonetes_absoluto'] },
+    { label: 'Segmentados', pctAliases: ['segmentados_pct', 'segmentados_rel', 'segmentados', 'neutrofilos_segmentados_pct', 'neutrofilos_segmentados'], absAliases: ['segmentados_abs', 'segmentados_absoluto', 'neutrofilos_segmentados_abs'] },
+    { label: 'Linfócitos', pctAliases: ['linfocitos_pct', 'linfocitos_rel', 'linfocitos'], absAliases: ['linfocitos_abs', 'linfocitos_absoluto'] },
+    { label: 'Monócitos', pctAliases: ['monocitos_pct', 'monocitos_rel', 'monocitos'], absAliases: ['monocitos_abs', 'monocitos_absoluto'] },
+    { label: 'Eosinófilos', pctAliases: ['eosinofilos_pct', 'eosinofilos_rel', 'eosinofilos'], absAliases: ['eosinofilos_abs', 'eosinofilos_absoluto'] },
+    { label: 'Basófilos', pctAliases: ['basofilos_pct', 'basofilos_rel', 'basofilos'], absAliases: ['basofilos_abs', 'basofilos_absoluto'] },
+  ];
+
+  const leucoRows: string[] = [];
+  if (leucoTotal && leucoTotal.value.trim() !== '') {
+    leucoRows.push(`<tr>
+      <td style="padding:2px 8px 2px 14px;width:36%;color:#0f172a;font-size:12px;">Leucócitos Totais</td>
+      <td style="padding:2px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(leucoTotal.value)}</td>
+      <td style="padding:2px 8px;width:16%;color:#334155;font-size:11.5px;">${escapeHtmlText(leucoTotal.unit || '/mm³')}</td>
+      <td style="padding:2px 8px;width:30%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;"></td>
+    </tr>`);
+  }
+
+  for (const diff of leucoDiffs) {
+    const pctEntry = findEntry(diff.pctAliases);
+    const absEntry = findEntry(diff.absAliases);
+    if (!pctEntry && !absEntry) continue;
+
+    let absDisplay = absEntry?.value?.trim() || '';
+    if (!absDisplay && pctEntry && leucoTotalNum !== null) {
+      const pctNum = parseBrNumber(pctEntry.value);
+      if (pctNum !== null) {
+        absDisplay = formatBrInteger((leucoTotalNum * pctNum) / 100);
+      }
+    }
+
+    const absWithUnit = absDisplay
+      ? absDisplay.includes('/mm') || absDisplay.includes('/µL')
+        ? absDisplay
+        : `${absDisplay} /mm³`
+      : '';
+
+    leucoRows.push(`<tr>
+      <td style="padding:2px 8px 2px 14px;width:36%;color:#0f172a;font-size:12px;">${escapeHtmlText(diff.label)}</td>
+      <td style="padding:2px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(pctEntry?.value || '0')}</td>
+      <td style="padding:2px 8px;width:16%;color:#334155;font-size:11.5px;">%</td>
+      <td style="padding:2px 8px;width:30%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(absWithUnit)}</td>
+    </tr>`);
+  }
+
+  const leucoNote = findEntry([
+    'observacao_leucograma',
+    'obs_leucograma',
+    'nota_leucograma',
+    'leucograma_obs',
+  ]);
+
+  const proteinas = findEntry([
+    'proteinas_plasmaticas',
+    'proteina_plasmatica',
+    'proteina_plasmaticas',
+    'ppt',
+  ]);
+
+  const materialEntry = findEntry(['material', 'amostra']);
+  const metodoEntry = findEntry(['metodo', 'metodologia']);
+
+  const extraEntries = entries.filter(([k]) => !consumedKeys.has(k));
+  const extraRows = extraEntries
+    .map(([k, v]) => {
+      const fieldMeta = fields.find((f) => f.field_name === k);
+      const label = fieldMeta?.field_label || k;
+      const unit = fieldMeta?.unit ? ` ${fieldMeta.unit}` : '';
+      return `<tr>
+        <td style="padding:2px 8px 2px 14px;width:40%;color:#0f172a;font-size:12px;">${escapeHtmlText(label)}</td>
+        <td colspan="2" style="padding:2px 8px;font-weight:700;color:#0f172a;font-size:12px;">${escapeHtmlText(String(v))}${escapeHtmlText(unit)}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const materialText = materialEntry?.value?.trim() || 'Sangue Total';
+  const metodoText =
+    metodoEntry?.value?.trim() || 'Analisador hematológico automático e microscopia óptica';
+
+  return `<div style="margin-bottom:14px;padding:10px 14px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+    <div style="font-size:13.5px;font-weight:800;color:#0b2240;letter-spacing:0.4px;margin-bottom:8px;border-bottom:1.5px solid #0b2240;padding-bottom:4px;">${escapeHtmlText(examTitle)}</div>
+    ${
+      eritroRows.length > 0
+        ? `<div style="font-size:12px;font-weight:700;color:#0f172a;margin-top:4px;margin-bottom:3px;">Eritrograma:</div>
+           <table style="width:100%;border-collapse:collapse;margin:0 0 4px 0;"><tbody>${eritroRows.join('')}</tbody></table>`
+        : ''
+    }
+    ${
+      eritroNote && eritroNote.value.trim()
+        ? `<div style="padding:4px 14px 6px 14px;font-size:12px;font-weight:700;color:#0f172a;">${escapeHtmlText(eritroNote.value)}</div>`
+        : ''
+    }
+    ${
+      plaquetas && plaquetas.value.trim()
+        ? `<table style="width:100%;border-collapse:collapse;margin:8px 0;"><tbody><tr>
+             <td style="padding:3px 8px 3px 0;width:40%;font-size:12px;font-weight:700;color:#0f172a;">Plaquetas</td>
+             <td style="padding:3px 8px;width:24%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(plaquetas.value)}</td>
+             <td style="padding:3px 8px;width:36%;color:#334155;font-size:11.5px;">${escapeHtmlText(plaquetas.unit || '/mm³')}</td>
+           </tr></tbody></table>`
+        : ''
+    }
+    ${
+      leucoRows.length > 0
+        ? `<div style="font-size:12px;font-weight:700;color:#0f172a;margin-top:6px;margin-bottom:3px;">Leucograma:</div>
+           <table style="width:100%;border-collapse:collapse;margin:0 0 4px 0;"><tbody>${leucoRows.join('')}</tbody></table>`
+        : ''
+    }
+    ${
+      leucoNote && leucoNote.value.trim()
+        ? `<div style="padding:4px 14px 6px 14px;font-size:12px;font-weight:700;color:#0f172a;">${escapeHtmlText(leucoNote.value)}</div>`
+        : ''
+    }
+    ${
+      proteinas && proteinas.value.trim()
+        ? `<table style="width:100%;border-collapse:collapse;margin:8px 0 4px 0;"><tbody><tr>
+             <td style="padding:3px 8px 3px 0;width:40%;font-size:12px;font-weight:700;color:#0f172a;">Proteína Plasmáticas</td>
+             <td style="padding:3px 8px;width:24%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(proteinas.value)}</td>
+             <td style="padding:3px 8px;width:36%;color:#334155;font-size:11.5px;">${escapeHtmlText(proteinas.unit || 'g/dL')}</td>
+           </tr></tbody></table>`
+        : ''
+    }
+    ${
+      extraRows
+        ? `<table style="width:100%;border-collapse:collapse;margin:6px 0;"><tbody>${extraRows}</tbody></table>`
+        : ''
+    }
+    <div style="margin-top:8px;padding-top:6px;border-top:1px solid #e2e8f0;font-size:10.5px;color:#475569;line-height:1.45;">
+      <div><strong>Material:</strong> ${escapeHtmlText(materialText)}</div>
+      <div><strong>Método:</strong> ${escapeHtmlText(metodoText)}</div>
+    </div>
+  </div>`;
+}
+
+export function buildStructuredResultHtml(res: ExamResultItem): string {
+  const entries = Object.entries(res.dynamic_content || {}).filter(
+    ([k, v]) => !k.startsWith('__') && v !== undefined && v !== null && String(v).trim() !== ''
+  );
+  const examCode = res.exam_code || res.exam?.code || 'EXAME';
+  const examName = res.exam_name || res.exam?.name || '';
+  const section = res.section || res.exam?.section || 'Geral';
+
+  if (entries.length > 0 && isHemogramaExam(examCode, examName)) {
+    return renderHemogramaResultHtml(res, entries);
+  }
+
+  const fields = res.input_fields || res.exam?.input_fields || [];
+  const refText =
+    res.reference_snapshot ||
+    res.matched_reference?.reference_text_content ||
+    'Referência padrão da espécie.';
+
+  const rows =
+    entries.length === 0
+      ? '<tr><td colspan="3" style="padding:8px 10px;color:#64748b;font-style:italic;border:1px solid #cbd5e1;">Parâmetros aguardando lançamento técnico</td></tr>'
+      : entries
+          .map(([k, v], idx) => {
+            const fieldMeta = fields.find((f) => f.field_name === k);
+            const rawLabel = fieldMeta?.field_label || k;
+            const label = escapeHtmlText(rawLabel);
+            const unit = fieldMeta?.unit ? ` ${escapeHtmlText(fieldMeta.unit)}` : '';
+            const sideRefHtml =
+              formatReferenceLinesHtml(resolveSideBySideReference(k, rawLabel, refText)) || '—';
+            const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
+            const formattedVal = escapeHtmlText(String(v)).replace(/\r?\n/g, '<br/>');
+            return `<tr style="background:${rowBg};">
+              <td style="padding:7px 10px;font-weight:600;color:#0f172a;border:1px solid #cbd5e1;vertical-align:top;">${label}</td>
+              <td style="padding:7px 10px;font-weight:800;color:#0b2240;border:1px solid #cbd5e1;vertical-align:top;">${formattedVal}${unit}</td>
+              <td style="padding:7px 10px;color:#334155;font-size:11px;line-height:1.45;border:1px solid #cbd5e1;vertical-align:top;">${sideRefHtml}</td>
+            </tr>`;
+          })
+          .join('');
+
+  return `<div style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+    <div style="padding:7px 12px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-weight:700;color:#0b2240;font-size:12px;display:flex;justify-content:space-between;align-items:center;">
+      <span>[${escapeHtmlText(examCode)}] ${escapeHtmlText(examName)}</span>
+      <span style="font-weight:600;color:#118a8a;font-size:10.5px;">${escapeHtmlText(section)}</span>
+    </div>
+    <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-top:0;margin-bottom:0;">
+      <thead>
+        <tr style="background:#118a8a;text-align:left;color:#ffffff;font-size:10.5px;text-transform:uppercase;">
+          <th style="padding:6px 10px;width:36%;font-weight:700;border:1px solid #118a8a;">Parâmetro / Analito</th>
+          <th style="padding:6px 10px;width:26%;font-weight:700;border:1px solid #118a8a;">Resultado</th>
+          <th style="padding:6px 10px;width:38%;font-weight:700;border:1px solid #118a8a;">Valores de Referência</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+}
+
 export function renderReportHtmlWithDynamicTags(
   template: ReportTemplate,
-  order: Order
+  order: Order,
+  signatures?: Signature[]
 ): string {
   const patient = order.patient;
   const vet = order.vet;
@@ -589,47 +874,45 @@ export function renderReportHtmlWithDynamicTags(
 
   const resultsInnerHtml = (order.results || [])
     .map((res) => {
-      const entries = Object.entries(res.dynamic_content || {});
-      const fields = res.input_fields || res.exam?.input_fields || [];
-      const refText =
-        res.reference_snapshot ||
-        res.matched_reference?.reference_text_content ||
-        'Referência padrão da espécie.';
-      const rows =
-        entries.length === 0
-          ? '<tr><td colspan="3" style="padding:8px 10px;color:#64748b;font-style:italic;border:1px solid #cbd5e1;">Parâmetros aguardando lançamento técnico</td></tr>'
-          : entries
-              .map(([k, v], idx) => {
-                const fieldMeta = fields.find((f) => f.field_name === k);
-                const rawLabel = fieldMeta?.field_label || k;
-                const label = escapeHtml(rawLabel);
-                const unit = fieldMeta?.unit ? ` ${escapeHtml(fieldMeta.unit)}` : '';
-                const sideRefHtml =
-                  formatReferenceLinesHtml(resolveSideBySideReference(k, rawLabel, refText)) || '—';
-                const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
-                return `<tr style="background:${rowBg};">
-                  <td style="padding:7px 10px;font-weight:600;color:#0f172a;border:1px solid #cbd5e1;vertical-align:top;">${label}</td>
-                  <td style="padding:7px 10px;font-weight:800;color:#0b2240;border:1px solid #cbd5e1;vertical-align:top;">${escapeHtml(String(v))}${unit}</td>
-                  <td style="padding:7px 10px;color:#334155;font-size:11px;line-height:1.45;border:1px solid #cbd5e1;vertical-align:top;">${sideRefHtml}</td>
-                </tr>`;
-              })
-              .join('');
-      return `<div style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
-        <div style="padding:7px 12px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-weight:700;color:#0b2240;font-size:12px;display:flex;justify-content:space-between;align-items:center;">
-          <span>[${escapeHtml(res.exam_code || res.exam?.code || 'EXAME')}] ${escapeHtml(res.exam_name || res.exam?.name || '')}</span>
-          <span style="font-weight:600;color:#118a8a;font-size:10.5px;">${escapeHtml(res.section || res.exam?.section || 'Geral')}</span>
-        </div>
-        <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-top:0;margin-bottom:0;">
-          <thead>
-            <tr style="background:#118a8a;text-align:left;color:#ffffff;font-size:10.5px;text-transform:uppercase;">
-              <th style="padding:6px 10px;width:36%;font-weight:700;border:1px solid #118a8a;">Parâmetro / Analito</th>
-              <th style="padding:6px 10px;width:26%;font-weight:700;border:1px solid #118a8a;">Resultado</th>
-              <th style="padding:6px 10px;width:38%;font-weight:700;border:1px solid #118a8a;">Valores de Referência</th>
-            </tr>
-          </thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>`;
+      const richHtmlRaw = String(
+        res.rich_report_html || res.dynamic_content?.__rich_report_html__ || ''
+      ).trim();
+      const sanitizedRichHtml = richHtmlRaw ? sanitizeReportHtmlFragment(richHtmlRaw) : '';
+      const entries = Object.entries(res.dynamic_content || {}).filter(
+        ([k, v]) => !k.startsWith('__') && v !== undefined && v !== null && String(v).trim() !== ''
+      );
+      const examCode = res.exam_code || res.exam?.code || 'EXAME';
+      const examName = res.exam_name || res.exam?.name || '';
+      const section = res.section || res.exam?.section || 'Geral';
+      const isHemograma = isHemogramaExam(examCode, examName);
+
+      if (sanitizedRichHtml) {
+        const richReplacesStructured =
+          entries.length === 0 ||
+          res.exam?.report_mode === 'rich_text' ||
+          (isHemograma && /hemograma/i.test(sanitizedRichHtml));
+
+        if (richReplacesStructured) {
+          return `<div style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+            <div style="padding:7px 12px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-weight:700;color:#0b2240;font-size:12px;display:flex;justify-content:space-between;align-items:center;">
+              <span>[${escapeHtml(examCode)}] ${escapeHtml(examName)}</span>
+              <span style="font-weight:600;color:#118a8a;font-size:10.5px;">${escapeHtml(section)}</span>
+            </div>
+            <div style="padding:12px 14px;font-size:12px;line-height:1.5;color:#0f172a;">${sanitizedRichHtml}</div>
+          </div>`;
+        }
+
+        // Hybrid / structured fields + rich-text observations/conclusion below
+        const structuredHtml = buildStructuredResultHtml(res);
+        return `<div style="margin-bottom:12px;">
+          ${structuredHtml}
+          <div style="margin-top:6px;padding:10px 14px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;font-size:12px;line-height:1.5;color:#0f172a;">
+            ${sanitizedRichHtml}
+          </div>
+        </div>`;
+      }
+
+      return buildStructuredResultHtml(res);
     })
     .join('');
 
@@ -673,12 +956,23 @@ export function renderReportHtmlWithDynamicTags(
   const logoHtml = `<img src="/images/vetlife-logo.jpg" alt="VetLife" style="height:46px;width:auto;object-fit:contain;border-radius:8px;vertical-align:middle;" />`;
   const sanitizedHeaderRaw = sanitizeReportHtmlFragment(template.header_html || '');
   const sanitizedBodyRaw = sanitizeReportHtmlFragment(template.body_template || '');
-  const sanitizedFooterRaw = sanitizeReportHtmlFragment(template.footer_html || '');
+  let sanitizedFooterRaw = sanitizeReportHtmlFragment(template.footer_html || '');
   const hasLogoInHeader =
     sanitizedHeaderRaw.includes('{{logo}}') || sanitizedHeaderRaw.includes('<img');
   const cleanHeaderHtml = hasLogoInHeader
     ? sanitizedHeaderRaw
     : `<div style="display:flex;align-items:center;gap:12px;">${logoHtml}<div style="flex:1;">${sanitizedHeaderRaw}</div></div>`;
+
+  const signaturesHtml = buildSignaturesHtml(signatures || []);
+  const footerHasSignaturesTag = sanitizedFooterRaw.includes('{{assinaturas}}');
+  if (!footerHasSignaturesTag && signaturesHtml) {
+    // Strip legacy hardcoded Kerollyn/Maysa signature table if present in custom DB template
+    sanitizedFooterRaw = sanitizedFooterRaw.replace(
+      /<table\b[^>]*>[\s\S]*?(?:Kerollyn|Maysa)[\s\S]*?<\/table>/gi,
+      ''
+    );
+    sanitizedFooterRaw = `${signaturesHtml}${sanitizedFooterRaw}`;
+  }
 
   const replacements: Record<string, string> = {
     '{{logo}}': logoHtml,
@@ -701,6 +995,7 @@ export function renderReportHtmlWithDynamicTags(
     '{{resultados}}': resultsHtml,
     '{{referencias}}': referencesHtml,
     '{{observacoes}}': observationsHtml,
+    '{{assinaturas}}': signaturesHtml,
   };
 
   let html = `<div class="vetlife-report-root" style="font-family:Arial,Helvetica,sans-serif;color:#0f172a;line-height:1.45;">
@@ -908,6 +1203,8 @@ function normalizeExam(ex: any): Exam {
     label_templates: rawTemplates,
     base_price: resolvedPrice,
     price: resolvedPrice,
+    default_report_html: ex.default_report_html ?? null,
+    report_mode: ex.report_mode ?? undefined,
   };
 }
 
@@ -1727,6 +2024,7 @@ export const api = {
     resultId: string,
     payload: {
       dynamic_content: Record<string, any>;
+      rich_report_html?: string | null;
       attachments?: ExamAttachment[];
       reference_snapshot?: string;
       notes?: string;

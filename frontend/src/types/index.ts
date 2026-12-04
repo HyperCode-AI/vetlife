@@ -55,6 +55,8 @@ export interface Exam {
   base_price?: number;
   price?: number;
   input_fields?: ExamInputField[];
+  default_report_html?: string | null;
+  report_mode?: 'structured' | 'rich_text' | 'hybrid';
   created_at?: string;
 }
 
@@ -136,6 +138,7 @@ export interface ExamResultItem {
   section?: string;
   applied_price?: number;
   dynamic_content: Record<string, any>;
+  rich_report_html?: string | null;
   reference_snapshot?: string;
   matched_reference?: ExamReference | null;
   attachments?: ExamAttachment[];

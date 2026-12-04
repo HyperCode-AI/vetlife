@@ -41,6 +41,8 @@ export const createExamSchema = z.object({
   label_qty: z.coerce.number().min(1).default(1),
   label_templates: z.array(examLabelTemplateSchema).optional(),
   reference_template_id: z.string().nullable().optional(),
+  default_report_html: z.string().nullable().optional(),
+  report_mode: z.enum(['structured', 'rich_text', 'hybrid']).optional(),
   base_price: z.coerce.number().min(0).optional(),
   price: z.coerce.number().min(0).optional(),
   input_fields: z.array(examInputFieldSchema).optional(),
@@ -93,4 +95,31 @@ export const createCollectionRequestSchema = z.object({
   address: z.string().min(5, 'Informe o endereço de coleta.'),
   preferred_date: z.string().optional(),
   notes: z.string().optional().default(''),
+});
+
+export const createSignatureSchema = z.object({
+  name: z.string().min(2, 'Informe o nome da pessoa responsável pela assinatura.'),
+  image_data_url: z
+    .string()
+    .min(20, 'Envie a imagem da assinatura.')
+    .refine(
+      (val) => /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(val.trim()),
+      'A imagem da assinatura deve ser PNG, JPG ou WebP.'
+    ),
+  is_active: z.boolean().optional().default(true),
+  display_order: z.coerce.number().int().min(0).optional(),
+});
+
+export const updateSignatureSchema = z.object({
+  name: z.string().min(2, 'Informe o nome da pessoa responsável pela assinatura.').optional(),
+  image_data_url: z
+    .string()
+    .min(20, 'Envie a imagem da assinatura.')
+    .refine(
+      (val) => /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(val.trim()),
+      'A imagem da assinatura deve ser PNG, JPG ou WebP.'
+    )
+    .optional(),
+  is_active: z.boolean().optional(),
+  display_order: z.coerce.number().int().min(0).optional(),
 });

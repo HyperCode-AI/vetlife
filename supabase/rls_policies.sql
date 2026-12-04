@@ -17,6 +17,7 @@ ALTER TABLE public.vets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.exam_results ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.collection_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.signatures ENABLE ROW LEVEL SECURITY;
 
 -- =============================================================================
 -- FUNÇÕES AUXILIARES DE SEGURANÇA (CLAIMS DO JWT / SUPABASE AUTH)
@@ -151,6 +152,18 @@ CREATE POLICY "report_templates_read_all" ON public.report_templates
 
 DROP POLICY IF EXISTS "report_templates_admin_write" ON public.report_templates;
 CREATE POLICY "report_templates_admin_write" ON public.report_templates
+    FOR ALL
+    USING (public.current_user_role() = 'admin')
+    WITH CHECK (public.current_user_role() = 'admin');
+
+-- 2.7. signatures (Cadastro de Assinaturas Digitais para Laudos)
+DROP POLICY IF EXISTS "signatures_read_all" ON public.signatures;
+CREATE POLICY "signatures_read_all" ON public.signatures
+    FOR SELECT
+    USING (true);
+
+DROP POLICY IF EXISTS "signatures_admin_write" ON public.signatures;
+CREATE POLICY "signatures_admin_write" ON public.signatures
     FOR ALL
     USING (public.current_user_role() = 'admin')
     WITH CHECK (public.current_user_role() = 'admin');

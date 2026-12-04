@@ -12,6 +12,7 @@ import {
   Patient,
   PriceTable,
   ReportTemplate,
+  Signature,
   User,
   Vet,
   parseTubeTypeToLabelTemplates,
@@ -192,9 +193,23 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   // EXAMS & INPUT FIELDS
   // ===========================================================================
   private enrichExam(exam: Exam): Exam {
-    let fields = this.state.examInputFields
-      .filter((f) => f.exam_id === exam.id)
-      .sort((a, b) => a.display_order - b.display_order);
+    const seededByCode = this.state.exams.find(
+      (e) => e.id === exam.id || e.code.toUpperCase() === String(exam.code || '').toUpperCase()
+    );
+
+    let fields =
+      Array.isArray(exam.input_fields) && exam.input_fields.length > 0
+        ? [...exam.input_fields].sort((a, b) => a.display_order - b.display_order)
+        : this.state.examInputFields
+            .filter((f) => f.exam_id === exam.id)
+            .sort((a, b) => a.display_order - b.display_order);
+
+    if (fields.length === 0 && seededByCode && seededByCode.id !== exam.id) {
+      fields = this.state.examInputFields
+        .filter((f) => f.exam_id === seededByCode.id)
+        .sort((a, b) => a.display_order - b.display_order)
+        .map((f) => ({ ...f, exam_id: exam.id }));
+    }
 
     if (fields.length === 0) {
       fields = [
@@ -275,6 +290,13 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         ? normalizedTemplates.reduce((acc, lt) => acc + lt.label_qty, 0)
         : Math.max(1, Number(exam.label_qty) || 1);
 
+    const resolvedDefaultHtml =
+      exam.default_report_html !== undefined
+        ? exam.default_report_html
+        : (seededByCode?.default_report_html ?? null);
+    const resolvedReportMode =
+      exam.report_mode || seededByCode?.report_mode || 'structured';
+
     return {
       ...exam,
       delivery_days: deliveryDays,
@@ -283,6 +305,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       material: exam.material || joinedTubes,
       label_qty: totalLabelQty,
       label_templates: normalizedTemplates,
+      default_report_html: resolvedDefaultHtml,
+      report_mode: resolvedReportMode,
       base_price: resolvedPrice,
       price: resolvedPrice,
       active_price: resolvedPrice,
@@ -1641,12 +1665,21 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           resolvedOrderTemplate = template;
         }
 
+        const resolvedRichHtml =
+          r.rich_report_html ??
+          (typeof r.dynamic_content?.__rich_report_html__ === 'string'
+            ? r.dynamic_content.__rich_report_html__
+            : null);
+
         const enrichedResult: ExamResult = {
           ...r,
+          rich_report_html: resolvedRichHtml,
           reference_snapshot: refSnapshot,
           exam,
           matched_references: matchedRefs,
         };
+
+        const activeSignatures = this.getSortedSignatures(this.state.signatures || [], true);
 
         enrichedResult.rendered_html = this.reportRenderer.renderExamResultHtml({
           template,
@@ -1655,6 +1688,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           vet,
           exam,
           result: enrichedResult,
+          signatures: activeSignatures,
         });
 
         return enrichedResult;
@@ -1679,7 +1713,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     const sb = getSupabaseClient();
     let orders: Order[];
     if (sb) {
-      const [{ data: rawOrders }, { data: rawResults }, { data: rawPatients }, { data: rawVets }, exams, allRefs, templates, priceTables] =
+      const [{ data: rawOrders }, { data: rawResults }, { data: rawPatients }, { data: rawVets }, exams, allRefs, templates, priceTables, activeSignatures] =
         await Promise.all([
           sb.from('orders').select('*').order('created_at', { ascending: false }),
           sb.from('exam_results').select('*'),
@@ -1689,6 +1723,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           this.listExamReferences(),
           this.listReportTemplates(),
           this.listPriceTables(),
+          this.listSignatures(true),
         ]);
 
       const patMap = new Map((rawPatients || []).map((p: any) => [p.id, this.referenceResolver.enrichPatientWithAge(p as Patient)]));
@@ -1723,8 +1758,14 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
             if (!resolvedOrderTemplate && tpl) {
               resolvedOrderTemplate = tpl;
             }
+            const resolvedRichHtml =
+              r.rich_report_html ??
+              (typeof r.dynamic_content?.__rich_report_html__ === 'string'
+                ? r.dynamic_content.__rich_report_html__
+                : null);
             const enrichedResult: ExamResult = {
               ...r,
+              rich_report_html: resolvedRichHtml,
               applied_price: Number(r.applied_price),
               reference_snapshot: refSnapshot,
               exam,
@@ -1738,6 +1779,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
                 vet,
                 exam,
                 result: enrichedResult,
+                signatures: activeSignatures,
               });
             }
             return enrichedResult;
@@ -2039,6 +2081,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       if (data.dynamic_content !== undefined) {
         patch.dynamic_content = { ...(current.dynamic_content || {}), ...data.dynamic_content };
       }
+      if (data.rich_report_html !== undefined) {
+        patch.rich_report_html = data.rich_report_html;
+      }
       if (data.reference_snapshot !== undefined) patch.reference_snapshot = data.reference_snapshot;
       if (data.attachments !== undefined) patch.attachments = data.attachments;
       if (data.pdf_url !== undefined) patch.pdf_url = data.pdf_url;
@@ -2055,8 +2100,40 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         .eq('id', current.id)
         .select('*')
         .single();
+
+      if (error && data.rich_report_html !== undefined && /rich_report_html/i.test(error.message)) {
+        // Graceful fallback if the rich_report_html column has not been migrated in Supabase yet
+        const fallbackPatch = { ...patch };
+        delete fallbackPatch.rich_report_html;
+        const baseDynamic = { ...(current.dynamic_content || {}), ...(data.dynamic_content || {}) };
+        if (data.rich_report_html) {
+          baseDynamic.__rich_report_html__ = data.rich_report_html;
+        } else {
+          delete baseDynamic.__rich_report_html__;
+        }
+        fallbackPatch.dynamic_content = baseDynamic;
+
+        const { data: fallbackUpdated, error: fallbackError } = await sb
+          .from('exam_results')
+          .update(fallbackPatch)
+          .eq('id', current.id)
+          .select('*')
+          .single();
+        if (fallbackError) throw new Error(fallbackError.message);
+        return {
+          ...(fallbackUpdated as ExamResult),
+          rich_report_html: data.rich_report_html ?? null,
+        };
+      }
       if (error) throw new Error(error.message);
-      return updated as ExamResult;
+      return {
+        ...(updated as ExamResult),
+        rich_report_html:
+          (updated as ExamResult).rich_report_html ??
+          (typeof (updated as ExamResult).dynamic_content?.__rich_report_html__ === 'string'
+            ? String((updated as ExamResult).dynamic_content.__rich_report_html__)
+            : null),
+      };
     }
 
     const idx = this.state.examResults.findIndex(
@@ -2070,12 +2147,21 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     }
 
     const current = this.state.examResults[idx];
+    const nextDynamic =
+      data.dynamic_content !== undefined
+        ? { ...current.dynamic_content, ...data.dynamic_content }
+        : { ...current.dynamic_content };
+    const nextRichHtml =
+      data.rich_report_html !== undefined
+        ? data.rich_report_html
+        : typeof nextDynamic.__rich_report_html__ === 'string'
+          ? String(nextDynamic.__rich_report_html__)
+          : (current.rich_report_html ?? null);
+
     const updated: ExamResult = {
       ...current,
-      dynamic_content:
-        data.dynamic_content !== undefined
-          ? { ...current.dynamic_content, ...data.dynamic_content }
-          : current.dynamic_content,
+      dynamic_content: nextDynamic,
+      rich_report_html: nextRichHtml,
       reference_snapshot:
         data.reference_snapshot !== undefined
           ? data.reference_snapshot
@@ -2521,6 +2607,175 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     const refreshed = await this.findInvoiceById(invoiceId);
     if (!refreshed) throw new NotFoundError(`Fatura '${invoiceId}' não encontrada.`);
     return refreshed;
+  }
+
+  // ===========================================================================
+  // SIGNATURES (Cadastro de Assinaturas Digitais para Laudos — máx. 6)
+  // ===========================================================================
+  private getSortedSignatures(list: Signature[], activeOnly = false): Signature[] {
+    return [...list]
+      .filter((sig) => (!activeOnly ? true : Boolean(sig.is_active)))
+      .sort((a, b) => {
+        const orderDiff = Number(a.display_order ?? 0) - Number(b.display_order ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      });
+  }
+
+  private isMissingTableError(err: { code?: string; message?: string } | null): boolean {
+    if (!err) return false;
+    const msg = String(err.message || '');
+    return (
+      err.code === '42P01' ||
+      err.code === 'PGRST205' ||
+      /relation .*signatures.* does not exist/i.test(msg) ||
+      /could not find the table .*signatures/i.test(msg)
+    );
+  }
+
+  public async listSignatures(activeOnly = false): Promise<Signature[]> {
+    const sb = getSupabaseClient();
+    if (sb) {
+      let query = sb
+        .from('signatures')
+        .select('*')
+        .order('display_order', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (activeOnly) {
+        query = query.eq('is_active', true);
+      }
+      const { data, error } = await query;
+      if (!error && data) {
+        return this.getSortedSignatures(data as Signature[], activeOnly);
+      }
+      if (error && !this.isMissingTableError(error)) {
+        throw new Error(error.message);
+      }
+    }
+    return this.getSortedSignatures(this.state.signatures || [], activeOnly);
+  }
+
+  public async findSignatureById(id: string): Promise<Signature | null> {
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('signatures')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+      if (!error) {
+        return (data as Signature) || null;
+      }
+      if (!this.isMissingTableError(error)) {
+        throw new Error(error.message);
+      }
+    }
+    return (this.state.signatures || []).find((s) => s.id === id) || null;
+  }
+
+  public async createSignature(
+    data: Omit<Signature, 'id' | 'created_at'>
+  ): Promise<Signature> {
+    const created: Signature = {
+      id: randomUUID(),
+      name: data.name.trim(),
+      image_data_url: data.image_data_url.trim(),
+      is_active: Boolean(data.is_active),
+      display_order: Number(data.display_order ?? 0),
+      created_at: new Date().toISOString(),
+    };
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { data: inserted, error } = await sb
+        .from('signatures')
+        .insert({
+          id: created.id,
+          name: created.name,
+          image_data_url: created.image_data_url,
+          is_active: created.is_active,
+          display_order: created.display_order,
+        })
+        .select('*')
+        .single();
+      if (!error && inserted) {
+        return inserted as Signature;
+      }
+      if (error && !this.isMissingTableError(error)) {
+        throw new Error(error.message);
+      }
+    }
+
+    if (!Array.isArray(this.state.signatures)) {
+      this.state.signatures = [];
+    }
+    this.state.signatures.push(created);
+    return created;
+  }
+
+  public async updateSignature(
+    id: string,
+    data: Partial<Omit<Signature, 'id' | 'created_at'>>
+  ): Promise<Signature> {
+    const sb = getSupabaseClient();
+    if (sb) {
+      const patch: Record<string, any> = {};
+      if (data.name !== undefined) patch.name = data.name.trim();
+      if (data.image_data_url !== undefined) patch.image_data_url = data.image_data_url.trim();
+      if (data.is_active !== undefined) patch.is_active = Boolean(data.is_active);
+      if (data.display_order !== undefined) patch.display_order = Number(data.display_order);
+
+      const { data: updated, error } = await sb
+        .from('signatures')
+        .update(patch)
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (!error && updated) {
+        return updated as Signature;
+      }
+      if (error && !this.isMissingTableError(error)) {
+        throw new Error(error.message);
+      }
+    }
+
+    if (!Array.isArray(this.state.signatures)) {
+      this.state.signatures = [];
+    }
+    const idx = this.state.signatures.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      throw new NotFoundError(`Assinatura '${id}' não encontrada.`);
+    }
+    const updated: Signature = {
+      ...this.state.signatures[idx],
+      ...data,
+      id,
+    };
+    this.state.signatures[idx] = updated;
+    return updated;
+  }
+
+  public async deleteSignature(id: string): Promise<void> {
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { error } = await sb.from('signatures').delete().eq('id', id);
+      if (!error) {
+        this.state.signatures = (this.state.signatures || []).filter((s) => s.id !== id);
+        return;
+      }
+      if (!this.isMissingTableError(error)) {
+        throw new Error(error.message);
+      }
+    }
+
+    if (!Array.isArray(this.state.signatures)) {
+      this.state.signatures = [];
+    }
+    const idx = this.state.signatures.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      throw new NotFoundError(`Assinatura '${id}' não encontrada.`);
+    }
+    this.state.signatures.splice(idx, 1);
   }
 }
 

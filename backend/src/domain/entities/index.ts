@@ -68,6 +68,8 @@ export function parseTubeTypeToLabelTemplates(
   });
 }
 
+export type ExamReportMode = 'structured' | 'rich_text' | 'hybrid';
+
 export interface Exam {
   id: string;
   code: string;
@@ -81,6 +83,8 @@ export interface Exam {
   label_qty: number;
   label_templates?: ExamLabelTemplate[];
   reference_template_id: string | null;
+  default_report_html?: string | null;
+  report_mode?: ExamReportMode;
   base_price?: number;
   price?: number;
   active_price?: number;
@@ -201,6 +205,7 @@ export interface ExamResult {
   exam_id: string;
   applied_price: number;
   dynamic_content: Record<string, string | number | boolean>;
+  rich_report_html?: string | null;
   reference_snapshot: string;
   attachments: ReportAttachment[];
   pdf_url: string | null;
@@ -209,6 +214,15 @@ export interface ExamResult {
   exam?: Exam;
   matched_references?: ExamReference[];
   rendered_html?: string;
+}
+
+export interface Signature {
+  id: string;
+  name: string;
+  image_data_url: string;
+  is_active: boolean;
+  display_order: number;
+  created_at: string;
 }
 
 export interface Order {

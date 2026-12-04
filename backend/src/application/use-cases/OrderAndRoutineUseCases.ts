@@ -337,6 +337,7 @@ export class OrderAndRoutineUseCases {
           exam_id: exam.id,
           applied_price: appliedPrice,
           dynamic_content: prev?.dynamic_content || {},
+          rich_report_html: prev?.rich_report_html ?? null,
           reference_snapshot:
             prev?.reference_snapshot ||
             this.referenceResolver.buildReferenceSnapshotText(matchedRefs),
@@ -440,6 +441,7 @@ export class OrderAndRoutineUseCases {
     resultId: string,
     input: {
       dynamic_content?: Record<string, string | number | boolean>;
+      rich_report_html?: string | null;
       attachments?: Array<Partial<ReportAttachment>>;
       reference_snapshot?: string;
       notes?: string;
@@ -464,6 +466,7 @@ export class OrderAndRoutineUseCases {
 
     await this.repo.updateExamResult(order.id, resultId, {
       dynamic_content: input.dynamic_content,
+      rich_report_html: input.rich_report_html,
       attachments: normalizedAttachments,
       reference_snapshot: input.reference_snapshot,
     });
@@ -519,6 +522,7 @@ export class OrderAndRoutineUseCases {
     }
 
     const nowIso = new Date().toISOString();
+    const activeSignatures = await this.repo.listSignatures(true);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
@@ -528,7 +532,7 @@ export class OrderAndRoutineUseCases {
       if (resultId && res.id !== resultId) continue;
       const examCode = (res.exam?.code || 'EXM').replace(/[^a-zA-Z0-9_-]/g, '');
       const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
-      const examPdfBuffer = customExamBuf || buildOrderPdfBuffer(order, res.id);
+      const examPdfBuffer = customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures);
       const uploadedExam = await uploadPdfToVercelBlob(
         `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
         examPdfBuffer,
@@ -551,7 +555,7 @@ export class OrderAndRoutineUseCases {
 
     if (allReleased) {
       const customFullBuf = this.decodeValidatedPdfBase64(options?.pdf_base64);
-      const fullPdfBuffer = customFullBuf || buildOrderPdfBuffer(refreshed);
+      const fullPdfBuffer = customFullBuf || buildOrderPdfBuffer(refreshed, undefined, activeSignatures);
       const uploadedFull = await uploadPdfToVercelBlob(
         `laudos/${refreshed.protocol_code}/laudo-completo-${refreshed.protocol_code}.pdf`,
         fullPdfBuffer,
@@ -587,6 +591,7 @@ export class OrderAndRoutineUseCases {
       throw new NotFoundError(`Atendimento '${orderId}' não encontrado.`);
     }
 
+    const activeSignatures = await this.repo.listSignatures(true);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
@@ -599,7 +604,7 @@ export class OrderAndRoutineUseCases {
         ''
       );
       const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
-      const examPdfBuffer = customExamBuf || buildOrderPdfBuffer(order, res.id);
+      const examPdfBuffer = customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures);
       const uploadedExam = await uploadPdfToVercelBlob(
         `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
         examPdfBuffer,
@@ -617,7 +622,7 @@ export class OrderAndRoutineUseCases {
     }
 
     const customFullBuf = this.decodeValidatedPdfBase64(options?.pdf_base64);
-    const fullPdfBuffer = customFullBuf || buildOrderPdfBuffer(order);
+    const fullPdfBuffer = customFullBuf || buildOrderPdfBuffer(order, undefined, activeSignatures);
     const uploadedFull = await uploadPdfToVercelBlob(
       `laudos/${order.protocol_code}/laudo-completo-${order.protocol_code}.pdf`,
       fullPdfBuffer,

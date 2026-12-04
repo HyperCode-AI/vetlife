@@ -10,6 +10,7 @@ import {
   Patient,
   PriceTable,
   ReportTemplate,
+  Signature,
   User,
   Vet,
 } from '../entities';
@@ -176,6 +177,17 @@ export interface IInvoiceRepository {
   cancelInvoice(invoiceId: string): Promise<Invoice>;
 }
 
+export interface ISignatureRepository {
+  listSignatures(activeOnly?: boolean): Promise<Signature[]>;
+  findSignatureById(id: string): Promise<Signature | null>;
+  createSignature(data: Omit<Signature, 'id' | 'created_at'>): Promise<Signature>;
+  updateSignature(
+    id: string,
+    data: Partial<Omit<Signature, 'id' | 'created_at'>>
+  ): Promise<Signature>;
+  deleteSignature(id: string): Promise<void>;
+}
+
 export interface IVetLifeRepository
   extends IUserRepository,
     IExamRepository,
@@ -186,6 +198,7 @@ export interface IVetLifeRepository
     IVetRepository,
     IOrderRepository,
     ICollectionRequestRepository,
-    IInvoiceRepository {
+    IInvoiceRepository,
+    ISignatureRepository {
   getStorageMode(): 'supabase' | 'in-memory-seeded';
 }
