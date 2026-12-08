@@ -421,7 +421,12 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
                                           res.reference_snapshot ||
                                           res.matched_reference?.reference_text_content ||
                                           'Referência padrão da espécie.';
-                                        const sideRef = resolveSideBySideReference(key, rawLabel, refText);
+                                        const sideRef = resolveSideBySideReference(
+                                          key,
+                                          rawLabel,
+                                          refText,
+                                          res.matched_references
+                                        );
                                         return (
                                           <tr key={key}>
                                             <td className="py-2 pr-3 text-[#1d1d1f] font-medium">

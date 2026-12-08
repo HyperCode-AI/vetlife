@@ -54,12 +54,13 @@ async function processSignatureImageFile(file: File): Promise<string> {
   const rawDataUrl = await readFileAsDataUrl(file);
   const img = await loadImage(rawDataUrl);
 
-  if (img.naturalWidth <= MAX_IMAGE_WIDTH_PX) {
+  // Convert WebP to PNG even when within width bounds so server-side PDF embedding supports it natively
+  if (img.naturalWidth <= MAX_IMAGE_WIDTH_PX && file.type !== 'image/webp') {
     return rawDataUrl;
   }
 
-  const scale = MAX_IMAGE_WIDTH_PX / img.naturalWidth;
-  const targetWidth = MAX_IMAGE_WIDTH_PX;
+  const scale = img.naturalWidth > MAX_IMAGE_WIDTH_PX ? MAX_IMAGE_WIDTH_PX / img.naturalWidth : 1;
+  const targetWidth = Math.max(1, Math.round(img.naturalWidth * scale));
   const targetHeight = Math.max(1, Math.round(img.naturalHeight * scale));
 
   const canvas = document.createElement('canvas');

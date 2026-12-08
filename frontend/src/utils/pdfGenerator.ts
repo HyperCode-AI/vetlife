@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
 import { Order, CollectionLabel, ReportTemplate } from '../types';
 import {
+  buildReferenceSnapshotFromRefs,
   DEFAULT_MERGED_REPORT_TEMPLATE,
   renderReportHtmlWithDynamicTags,
 } from '../services/api';
@@ -102,31 +103,19 @@ function normalizeOrderForPdf(order: Order): Order {
       }
     }
 
-    const matchedRefsList = (res as any).matched_references as
-      | Array<{
-          species?: string;
-          gender?: string;
-          min_age_days?: number;
-          max_age_days?: number;
-          reference_text_content?: string;
-        }>
-      | undefined;
+    const matchedRefsList = res.matched_references;
+    const matchedRefsSnapshot = buildReferenceSnapshotFromRefs(matchedRefsList);
+    const hasLabeledMatchedRefs =
+      Array.isArray(matchedRefsList) &&
+      matchedRefsList.some((ref) => Boolean(ref?.parameter_name && ref.parameter_name.trim()));
 
     const resolvedRefSnapshot =
+      (hasLabeledMatchedRefs && matchedRefsSnapshot) ||
       (res.reference_snapshot && res.reference_snapshot.trim()) ||
       (res.matched_reference?.reference_text_content &&
         res.matched_reference.reference_text_content.trim()) ||
-      (Array.isArray(matchedRefsList) && matchedRefsList.length > 0
-        ? matchedRefsList
-            .filter((ref) => ref?.reference_text_content?.trim())
-            .map((ref) => {
-              const rangeLabel = `${ref.species || 'Geral'} | Sexo: ${ref.gender || 'Ambos'} | Idade: ${
-                ref.min_age_days ?? 0
-              } a ${ref.max_age_days ?? 9125} dias`;
-              return `[${rangeLabel}] ${ref.reference_text_content}`;
-            })
-            .join('\n')
-        : '');
+      matchedRefsSnapshot ||
+      '';
 
     return {
       ...res,
@@ -338,7 +327,7 @@ function sanitizePdfText(input: string): string {
     .replace(/\)/g, '\\)');
 }
 
-async function waitForImagesLoaded(container: HTMLElement, timeoutMs = 3500): Promise<void> {
+async function waitForImagesLoaded(container: HTMLElement, timeoutMs = 4500): Promise<void> {
   const images = Array.from(container.querySelectorAll('img'));
   if (images.length === 0) return;
 
@@ -346,8 +335,15 @@ async function waitForImagesLoaded(container: HTMLElement, timeoutMs = 3500): Pr
     images.map(
       (img) =>
         new Promise<void>((resolve) => {
+          const finishAfterDecode = () => {
+            if (typeof img.decode === 'function') {
+              img.decode().catch(() => undefined).finally(() => resolve());
+            } else {
+              resolve();
+            }
+          };
           if (img.complete && img.naturalWidth > 0) {
-            resolve();
+            finishAfterDecode();
             return;
           }
           let settled = false;
@@ -356,11 +352,17 @@ async function waitForImagesLoaded(container: HTMLElement, timeoutMs = 3500): Pr
             settled = true;
             img.removeEventListener('load', finish);
             img.removeEventListener('error', finish);
-            resolve();
+            finishAfterDecode();
           };
           img.addEventListener('load', finish);
           img.addEventListener('error', finish);
-          setTimeout(finish, timeoutMs);
+          setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            img.removeEventListener('load', finish);
+            img.removeEventListener('error', finish);
+            resolve();
+          }, timeoutMs);
         })
     )
   );
@@ -484,8 +486,8 @@ export async function generateOrderPdfBlob(
       }
 
       const sliceHeightMm = currentSlicePx / pxPerMm;
-      const sliceDataUrl = sliceCanvas.toDataURL('image/png');
-      pdf.addImage(sliceDataUrl, 'PNG', 0, topMarginMm, pageWidthMm, sliceHeightMm, undefined, 'FAST');
+      const sliceDataUrl = sliceCanvas.toDataURL('image/jpeg', 0.92);
+      pdf.addImage(sliceDataUrl, 'JPEG', 0, topMarginMm, pageWidthMm, sliceHeightMm, undefined, 'FAST');
 
       yOffsetPx += currentSlicePx;
       pageIdx += 1;

@@ -237,7 +237,8 @@ export class OrderAndRoutineUseCases {
         exam.id,
         patient.species,
         patient.gender,
-        patient.age_days || 365
+        patient.age_days || 365,
+        { inputFields: exam.input_fields, allExams: exams }
       );
 
       resultsPayload.push({
@@ -330,7 +331,8 @@ export class OrderAndRoutineUseCases {
           exam.id,
           patient.species,
           patient.gender,
-          patient.age_days || 365
+          patient.age_days || 365,
+          { inputFields: exam.input_fields, allExams: exams }
         );
 
         resultsPayload.push({

@@ -1,4 +1,9 @@
-import { ExamReference, Patient } from '../entities';
+import { Exam, ExamInputField, ExamReference, Patient } from '../entities';
+import {
+  isDescriptiveOrObservationField,
+  matchesParameterName,
+  resolveSideBySideReference,
+} from './ReportRendererService';
 
 /**
  * SRP: Domain service responsible for HU-04
@@ -42,9 +47,8 @@ export class ReferenceResolverService {
     };
   }
 
-  public resolveReferencesForPatient(
-    allReferences: ExamReference[],
-    examId: string,
+  private filterByPatientDemographics(
+    refs: ExamReference[],
     species: string,
     gender: string,
     ageDays: number
@@ -52,14 +56,11 @@ export class ReferenceResolverService {
     const normalizedSpecies = (species || '').trim().toLowerCase();
     const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
 
-    const examRefs = allReferences.filter((ref) => ref.exam_id === examId);
-
-    const exactMatches = examRefs.filter((ref) => {
-      const speciesMatch =
-        ref.species.trim().toLowerCase() === normalizedSpecies ||
-        ref.species.trim().toLowerCase() === 'todos';
+    const exactMatches = refs.filter((ref) => {
+      const refSpecies = (ref.species || '').trim().toLowerCase();
+      const speciesMatch = refSpecies === normalizedSpecies || refSpecies === 'todos';
       const genderMatch =
-        ref.gender === 'Ambos' || ref.gender.toUpperCase() === normalizedGender;
+        ref.gender === 'Ambos' || (ref.gender || '').toUpperCase() === normalizedGender;
       const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
       return speciesMatch && genderMatch && ageMatch;
     });
@@ -68,11 +69,95 @@ export class ReferenceResolverService {
       return exactMatches;
     }
 
-    // Fallback to same species regardless of age range if specific age bracket not found
-    const speciesMatches = examRefs.filter(
-      (ref) => ref.species.trim().toLowerCase() === normalizedSpecies
+    const speciesMatches = refs.filter(
+      (ref) => (ref.species || '').trim().toLowerCase() === normalizedSpecies
     );
-    return speciesMatches.length > 0 ? speciesMatches : examRefs;
+    return speciesMatches.length > 0 ? speciesMatches : refs;
+  }
+
+  public resolveReferencesForPatient(
+    allReferences: ExamReference[],
+    examId: string,
+    species: string,
+    gender: string,
+    ageDays: number,
+    examContext?: {
+      inputFields?: ExamInputField[];
+      allExams?: Exam[];
+    }
+  ): ExamReference[] {
+    const examRefs = allReferences.filter((ref) => ref.exam_id === examId);
+    const baseResolved = this.filterByPatientDemographics(examRefs, species, gender, ageDays);
+
+    const inputFields = examContext?.inputFields;
+    if (!Array.isArray(inputFields) || inputFields.length === 0) {
+      return baseResolved;
+    }
+
+    // Verifica se existem campos analíticos do perfil ainda não cobertos pelas refs diretas do exame
+    // e complementa com referências individuais compatíveis (mesma espécie/sexo/idade) cadastradas
+    // em outros exames do catálogo (ex.: ALT/TGP e CREATININA individuais para o perfil [01CAT]).
+    const baseSnapshot = baseResolved.length > 0 ? this.buildReferenceSnapshotText(baseResolved) : '';
+    const examById = new Map((examContext?.allExams || []).map((e) => [e.id, e]));
+    const normalizedSpecies = (species || '').trim().toLowerCase();
+    const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
+
+    const otherRefs = allReferences.filter((ref) => {
+      if (ref.exam_id === examId) return false;
+      const content = String(ref.reference_text_content || '').trim();
+      if (!content || /[|\n;]/.test(content)) return false;
+      const refSpecies = (ref.species || '').trim().toLowerCase();
+      const speciesMatch = refSpecies === normalizedSpecies || refSpecies === 'todos';
+      const genderMatch =
+        ref.gender === 'Ambos' || (ref.gender || '').toUpperCase() === normalizedGender;
+      const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
+      return speciesMatch && genderMatch && ageMatch;
+    });
+
+    if (otherRefs.length === 0) {
+      return baseResolved;
+    }
+
+    const combined = [...baseResolved];
+    const seenIds = new Set(combined.map((r) => r.id));
+
+    for (const field of inputFields) {
+      const fName = field.field_name || '';
+      const fLabel = field.field_label || fName;
+      if (isDescriptiveOrObservationField(fName, fLabel)) continue;
+
+      const alreadyCovered =
+        resolveSideBySideReference(fName, fLabel, baseSnapshot, baseResolved) !== '—';
+      if (alreadyCovered) continue;
+
+      const matchedIndividual = otherRefs.find((ref) => {
+        if (seenIds.has(ref.id)) return false;
+        const paramName = String(ref.parameter_name || '').trim();
+        if (paramName && matchesParameterName(fName, fLabel, paramName)) {
+          return true;
+        }
+        const linkedExam = examById.get(ref.exam_id);
+        if (linkedExam?.name && matchesParameterName(fName, fLabel, linkedExam.name)) {
+          return true;
+        }
+        return false;
+      });
+
+      if (matchedIndividual) {
+        seenIds.add(matchedIndividual.id);
+        const linkedExam = examById.get(matchedIndividual.exam_id);
+        const enrichedParamName =
+          (matchedIndividual.parameter_name || '').trim() ||
+          linkedExam?.name ||
+          fLabel;
+        combined.push({
+          ...matchedIndividual,
+          parameter_name: enrichedParamName,
+        });
+      }
+    }
+
+    return combined;
   }
 
   public buildReferenceSnapshotText(references: ExamReference[]): string {
@@ -82,7 +167,14 @@ export class ReferenceResolverService {
     return references
       .map((ref) => {
         const rangeLabel = `${ref.species} | Sexo: ${ref.gender} | Idade: ${ref.min_age_days} a ${ref.max_age_days} dias`;
-        return `[${rangeLabel}] ${ref.reference_text_content}`;
+        const content = String(ref.reference_text_content || '').trim();
+        const paramName = String(ref.parameter_name || '').trim();
+        const isMultiLineOrKeyed = /[|\n;:]/.test(content);
+        const formattedContent =
+          paramName && content && !isMultiLineOrKeyed
+            ? `${paramName}: ${content}`
+            : content;
+        return `[${rangeLabel}] ${formattedContent}`;
       })
       .join('\n');
   }

@@ -740,7 +740,12 @@ export const VetPortal: React.FC<VetPortalProps> = ({
                                         const fMeta = fields.find((f) => f.field_name === k);
                                         const rawLabel = fMeta?.field_label || k;
                                         const unit = fMeta?.unit ? ` ${fMeta.unit}` : '';
-                                        const sideRef = resolveSideBySideReference(k, rawLabel, refText);
+                                        const sideRef = resolveSideBySideReference(
+                                          k,
+                                          rawLabel,
+                                          refText,
+                                          res.matched_references
+                                        );
                                         return (
                                           <tr key={k}>
                                             <td className="py-1.5 pr-2 font-medium text-[#1d1d1f]">

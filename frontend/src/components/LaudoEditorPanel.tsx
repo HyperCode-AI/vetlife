@@ -25,6 +25,7 @@ import {
   ReportTemplate,
 } from '../types';
 import {
+  buildReferenceSnapshotFromRefs,
   buildStructuredResultHtml,
   decodeHtmlEntities,
   formatAgeLabel,
@@ -260,6 +261,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
   const effectiveRefRaw =
     matchedRefForCurrentResult?.reference_text_content ||
+    buildReferenceSnapshotFromRefs(currentResultItem?.matched_references) ||
     currentResultItem?.reference_snapshot ||
     '';
   const isRichHtmlRef = /<[a-z][\s\S]*>/i.test(effectiveRefRaw);
@@ -452,13 +454,15 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
               {dynamicFieldsToRender.map((fld) => {
                 const val = dynamicValues[fld.field_name] ?? '';
                 const isWideField = fld.field_type === 'text' || fld.field_type === 'textarea';
-                const rawSideRef = effectiveRefRaw
-                  ? resolveSideBySideReference(
-                      fld.field_name,
-                      fld.field_label || fld.field_name,
-                      effectiveRefRaw
-                    )
-                  : '';
+                const rawSideRef =
+                  effectiveRefRaw || currentResultItem?.matched_references?.length
+                    ? resolveSideBySideReference(
+                        fld.field_name,
+                        fld.field_label || fld.field_name,
+                        effectiveRefRaw,
+                        currentResultItem?.matched_references
+                      )
+                    : '';
                 const conciseRefHint =
                   rawSideRef &&
                   rawSideRef !== '—' &&

@@ -85,6 +85,7 @@ export interface ExamReference {
   id: string;
   exam_id: string;
   exam_name?: string;
+  parameter_name?: string | null;
   species: string; // 'Canino' | 'Felino' | 'Equino' | 'Silvestre'
   gender: string;  // 'M' | 'F' | 'Ambos'
   min_age_days: number;
@@ -141,6 +142,7 @@ export interface ExamResultItem {
   rich_report_html?: string | null;
   reference_snapshot?: string;
   matched_reference?: ExamReference | null;
+  matched_references?: ExamReference[];
   attachments?: ExamAttachment[];
   notes?: string;
   pdf_url?: string;

@@ -1,9 +1,282 @@
+import zlib from 'zlib';
 import { Invoice, Order, SampleLabel, Signature } from '../domain/entities';
 import {
+  buildHemogramaAlignedRows,
   decodeHtmlEntities,
+  isHemogramaStructuredExam,
   resolveSideBySideReference,
   stripFormControlsToText,
 } from '../domain/services/ReportRendererService';
+
+export interface PdfEmbeddedImage {
+  width: number;
+  height: number;
+  colorSpace: '/DeviceRGB' | '/DeviceGray' | '/DeviceCMYK';
+  bitsPerComponent: number;
+  filter: '/DCTDecode' | '/FlateDecode';
+  data: Buffer;
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodeJpegForPdf(buf: Buffer): PdfEmbeddedImage | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset++;
+      continue;
+    }
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) break;
+    const marker = buf[offset++];
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (offset + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) break;
+
+    if (
+      marker === 0xc0 ||
+      marker === 0xc1 ||
+      marker === 0xc2 ||
+      marker === 0xc3 ||
+      marker === 0xc5 ||
+      marker === 0xc6 ||
+      marker === 0xc7 ||
+      marker === 0xc9 ||
+      marker === 0xca ||
+      marker === 0xcb
+    ) {
+      if (offset + 8 > buf.length) return null;
+      const bitsPerComponent = buf[offset + 2];
+      const height = buf.readUInt16BE(offset + 3);
+      const width = buf.readUInt16BE(offset + 5);
+      const components = buf[offset + 7];
+      if (!width || !height) return null;
+      const colorSpace: PdfEmbeddedImage['colorSpace'] =
+        components === 1 ? '/DeviceGray' : components === 4 ? '/DeviceCMYK' : '/DeviceRGB';
+      return {
+        width,
+        height,
+        colorSpace,
+        bitsPerComponent: bitsPerComponent || 8,
+        filter: '/DCTDecode',
+        data: buf,
+      };
+    }
+    offset += segLen;
+  }
+  return null;
+}
+
+function decodePngForPdf(buf: Buffer): PdfEmbeddedImage | null {
+  // PNG 8-byte magic header
+  if (
+    buf.length < 33 ||
+    buf[0] !== 0x89 ||
+    buf[1] !== 0x50 ||
+    buf[2] !== 0x4e ||
+    buf[3] !== 0x47 ||
+    buf[4] !== 0x0d ||
+    buf[5] !== 0x0a ||
+    buf[6] !== 0x1a ||
+    buf[7] !== 0x0a
+  ) {
+    return null;
+  }
+
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  let palette: Buffer | null = null;
+  let trns: Buffer | null = null;
+  const idatChunks: Buffer[] = [];
+
+  let offset = 8;
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buf.length) break;
+
+    if (type === 'IHDR' && length >= 13) {
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      bitDepth = buf[dataStart + 8];
+      colorType = buf[dataStart + 9];
+      interlace = buf[dataStart + 12];
+    } else if (type === 'PLTE') {
+      palette = buf.subarray(dataStart, dataEnd);
+    } else if (type === 'tRNS') {
+      trns = buf.subarray(dataStart, dataEnd);
+    } else if (type === 'IDAT') {
+      idatChunks.push(buf.subarray(dataStart, dataEnd));
+    } else if (type === 'IEND') {
+      break;
+    }
+
+    offset = dataEnd + 4;
+  }
+
+  if (!width || !height || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
+    return null;
+  }
+
+  const channelsByColorType: Record<number, number> = {
+    0: 1, // Grayscale
+    2: 3, // RGB
+    3: 1, // Indexed
+    4: 2, // Grayscale + Alpha
+    6: 4, // RGBA
+  };
+  const bpp = channelsByColorType[colorType];
+  if (!bpp) return null;
+
+  let inflated: Buffer;
+  try {
+    inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  } catch {
+    return null;
+  }
+
+  const stride = width * bpp;
+  if (inflated.length < height * (stride + 1)) {
+    return null;
+  }
+
+  const raw = Buffer.alloc(height * stride);
+  for (let row = 0; row < height; row++) {
+    const filterType = inflated[row * (stride + 1)];
+    const srcRowStart = row * (stride + 1) + 1;
+    const dstRowStart = row * stride;
+
+    for (let i = 0; i < stride; i++) {
+      const x = inflated[srcRowStart + i];
+      const a = i >= bpp ? raw[dstRowStart + i - bpp] : 0;
+      const b = row > 0 ? raw[dstRowStart - stride + i] : 0;
+      const c = row > 0 && i >= bpp ? raw[dstRowStart - stride + i - bpp] : 0;
+
+      let recon = x;
+      if (filterType === 1) {
+        recon = (x + a) & 0xff;
+      } else if (filterType === 2) {
+        recon = (x + b) & 0xff;
+      } else if (filterType === 3) {
+        recon = (x + ((a + b) >> 1)) & 0xff;
+      } else if (filterType === 4) {
+        recon = (x + paethPredictor(a, b, c)) & 0xff;
+      }
+      raw[dstRowStart + i] = recon;
+    }
+  }
+
+  // Convert to opaque 24-bit RGB composited on white (#ffffff) for universal PDF compatibility
+  const rgb = Buffer.alloc(width * height * 3);
+  let outIdx = 0;
+  for (let row = 0; row < height; row++) {
+    const rowStart = row * stride;
+    for (let col = 0; col < width; col++) {
+      const px = rowStart + col * bpp;
+      let r = 255;
+      let g = 255;
+      let b = 255;
+      let a = 255;
+
+      if (colorType === 6) {
+        r = raw[px];
+        g = raw[px + 1];
+        b = raw[px + 2];
+        a = raw[px + 3];
+      } else if (colorType === 2) {
+        r = raw[px];
+        g = raw[px + 1];
+        b = raw[px + 2];
+        if (trns && trns.length >= 6) {
+          const tr = trns.readUInt16BE(0) & 0xff;
+          const tg = trns.readUInt16BE(2) & 0xff;
+          const tb = trns.readUInt16BE(4) & 0xff;
+          if (r === tr && g === tg && b === tb) a = 0;
+        }
+      } else if (colorType === 4) {
+        r = g = b = raw[px];
+        a = raw[px + 1];
+      } else if (colorType === 0) {
+        r = g = b = raw[px];
+        if (trns && trns.length >= 2 && r === (trns.readUInt16BE(0) & 0xff)) {
+          a = 0;
+        }
+      } else if (colorType === 3 && palette) {
+        const idx = raw[px];
+        if (idx * 3 + 2 < palette.length) {
+          r = palette[idx * 3];
+          g = palette[idx * 3 + 1];
+          b = palette[idx * 3 + 2];
+        }
+        if (trns && idx < trns.length) {
+          a = trns[idx];
+        }
+      }
+
+      if (a === 255) {
+        rgb[outIdx++] = r;
+        rgb[outIdx++] = g;
+        rgb[outIdx++] = b;
+      } else if (a === 0) {
+        rgb[outIdx++] = 255;
+        rgb[outIdx++] = 255;
+        rgb[outIdx++] = 255;
+      } else {
+        const inv = 255 - a;
+        rgb[outIdx++] = Math.round((r * a + 255 * inv) / 255);
+        rgb[outIdx++] = Math.round((g * a + 255 * inv) / 255);
+        rgb[outIdx++] = Math.round((b * a + 255 * inv) / 255);
+      }
+    }
+  }
+
+  return {
+    width,
+    height,
+    colorSpace: '/DeviceRGB',
+    bitsPerComponent: 8,
+    filter: '/FlateDecode',
+    data: zlib.deflateSync(rgb),
+  };
+}
+
+/**
+ * Decodifica uma assinatura em Data URL (PNG ou JPEG) para objeto XObject de imagem PDF 1.4.
+ */
+export function decodeImageDataUrlForPdf(dataUrl?: string | null): PdfEmbeddedImage | null {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = dataUrl.trim().match(/^data:image\/(png|jpeg|jpg);base64,([\s\S]+)$/i);
+  if (!match) return null;
+
+  const mime = match[1].toLowerCase();
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  } catch {
+    return null;
+  }
+  if (!buf || buf.length < 16) return null;
+
+  if (mime === 'png') {
+    return decodePngForPdf(buf);
+  }
+  return decodeJpegForPdf(buf);
+}
 
 const localPdfStore = new Map<string, Buffer>();
 
@@ -178,7 +451,11 @@ function resolveResultReferenceSnapshot(res: NonNullable<Order['results']>[numbe
       .filter((ref) => ref?.reference_text_content && ref.reference_text_content.trim())
       .map((ref) => {
         const rangeLabel = `${ref.species} | Sexo: ${ref.gender} | Idade: ${ref.min_age_days} a ${ref.max_age_days} dias`;
-        return `[${rangeLabel}] ${ref.reference_text_content}`;
+        const content = ref.reference_text_content.trim();
+        const paramName = String(ref.parameter_name || '').trim();
+        const isMultiOrKeyed = /[|\n;:]/.test(content);
+        const formatted = paramName && !isMultiOrKeyed ? `${paramName}: ${content}` : content;
+        return `[${rangeLabel}] ${formatted}`;
       })
       .join('\n');
   }
@@ -572,6 +849,120 @@ export function buildOrderPdfBuffer(
         TEXT_MUTED
       );
       y -= 28;
+    } else if (isHemogramaStructuredExam(res.exam, rawDynamic)) {
+      const hC1W = 152;
+      const hC2W = 92;
+      const hAbsW = 78;
+      const hC3W = CONTENT_W - hC1W - hC2W - hAbsW; // 201 pt
+      const SECTION_BG_FILL = '0.902 0.957 0.957 rg';
+
+      const drawHemogramaHeader = (speciesLabel: string) => {
+        const rowH = 18;
+        drawRectFill(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_FILL);
+        drawRectStroke(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_STROKE, 0.5);
+        const textY = y - 12.2;
+        drawText('PARAMETRO ANALISADO', M_LEFT + 6, textY, 7.6, true, WHITE_FILL);
+        drawRightText('RESULTADO', M_LEFT + hC1W + hC2W - 6, textY, 7.6, true, WHITE_FILL);
+        drawRightText('ABSOLUTO', M_LEFT + hC1W + hC2W + hAbsW - 6, textY, 7.6, true, WHITE_FILL);
+        const refHeader =
+          wrapHelveticaText(`REFERENCIA (${speciesLabel})`, hC3W - 12, 7.6, true)[0] || 'REFERENCIA';
+        drawText(refHeader, M_LEFT + hC1W + hC2W + hAbsW + 6, textY, 7.6, true, WHITE_FILL);
+        y -= rowH;
+      };
+
+      const alignedRows = buildHemogramaAlignedRows({
+        fields,
+        dynamicContent: rawDynamic,
+        referenceSnapshot: resolvedRefSnapshot,
+        matchedReferences: res.matched_references,
+      });
+
+      ensureSpace(38);
+      drawHemogramaHeader(patientSpecies);
+
+      let zebraIdx = 0;
+      for (const row of alignedRows) {
+        if (row.kind === 'section') {
+          zebraIdx = 0;
+          const secH = 16;
+          if (ensureSpace(secH + 20)) {
+            drawHemogramaHeader(patientSpecies);
+          }
+          const secBottom = y - secH;
+          drawRectFill(M_LEFT, secBottom, CONTENT_W, secH, SECTION_BG_FILL);
+          drawRectStroke(M_LEFT, secBottom, CONTENT_W, secH, BORDER_STROKE, 0.45);
+          drawText(row.label, M_LEFT + 6, y - 11, 7.5, true, NAVY_FILL);
+          y = secBottom;
+          continue;
+        }
+
+        const labelLines = wrapHelveticaText(row.label, hC1W - 10, 7.6, true);
+        const valLines = wrapHelveticaText(row.valueText || '', hC2W - 10, 7.8, true);
+        const absLines = row.absoluteText
+          ? wrapHelveticaText(row.absoluteText, hAbsW - 10, 7.6, false)
+          : [''];
+        const refLines =
+          row.kind === 'observation'
+            ? ['-']
+            : splitPipeReferenceLines(row.referenceText || '-', hC3W - 10, 7.2);
+
+        const maxLines = Math.max(labelLines.length, valLines.length, absLines.length, refLines.length);
+        const lineStep = 10.4;
+        const rowH = Math.max(19, maxLines * lineStep + 8);
+
+        if (ensureSpace(rowH)) {
+          drawHemogramaHeader(patientSpecies);
+        }
+
+        const rowBottom = y - rowH;
+        drawRectFill(
+          M_LEFT,
+          rowBottom,
+          CONTENT_W,
+          rowH,
+          zebraIdx++ % 2 === 1 ? ZEBRA_FILL : WHITE_FILL
+        );
+        drawRectStroke(M_LEFT, rowBottom, CONTENT_W, rowH, BORDER_STROKE, 0.45);
+        drawLine(M_LEFT + hC1W, rowBottom, M_LEFT + hC1W, y, BORDER_STROKE, 0.4);
+        drawLine(M_LEFT + hC1W + hC2W, rowBottom, M_LEFT + hC1W + hC2W, y, BORDER_STROKE, 0.4);
+        drawLine(
+          M_LEFT + hC1W + hC2W + hAbsW,
+          rowBottom,
+          M_LEFT + hC1W + hC2W + hAbsW,
+          y,
+          BORDER_STROKE,
+          0.4
+        );
+
+        let ly = y - 11.5;
+        for (const l of labelLines) {
+          drawText(l, M_LEFT + 6, ly, 7.6, true, TEXT_DARK);
+          ly -= lineStep;
+        }
+
+        let vy = y - 11.5;
+        for (const v of valLines) {
+          drawRightText(v, M_LEFT + hC1W + hC2W - 6, vy, 7.8, true, TEAL_FILL);
+          vy -= lineStep;
+        }
+
+        if (row.absoluteText) {
+          let ay = y - 11.5;
+          for (const a of absLines) {
+            drawRightText(a, M_LEFT + hC1W + hC2W + hAbsW - 6, ay, 7.6, false, TEXT_DARK);
+            ay -= lineStep;
+          }
+        }
+
+        let ry = y - 11.5;
+        for (const r of refLines) {
+          drawText(r, M_LEFT + hC1W + hC2W + hAbsW + 6, ry, 7.2, false, TEXT_MUTED);
+          ry -= lineStep;
+        }
+
+        y = rowBottom;
+      }
+      y -= 10;
     } else {
       ensureSpace(38);
       drawTableHeader(patientSpecies);
@@ -581,7 +972,12 @@ export function buildOrderPdfBuffer(
         const rawLabel = meta?.field_label || key;
         const unit = meta?.unit ? ` ${meta.unit}` : '';
         const valText = `${val ?? ''}${unit}`;
-        const paramRef = resolveSideBySideReference(key, rawLabel, resolvedRefSnapshot);
+        const paramRef = resolveSideBySideReference(
+          key,
+          rawLabel,
+          resolvedRefSnapshot,
+          res.matched_references
+        );
 
         const labelLines = wrapHelveticaText(rawLabel, c1W - 12, 7.8, true);
         const valLines = wrapHelveticaText(valText, c2W - 12, 8.0, true);
@@ -740,6 +1136,9 @@ export function buildOrderPdfBuffer(
     y -= obsH + 12;
   }
 
+  // Embedded signature images (PDF 1.4 XObjects)
+  const pdfImages: Array<{ name: string; image: PdfEmbeddedImage }> = [];
+
   // Dynamic Active Signatures Block (max 6, max 3 per row, max 2 rows centered)
   const resolvedActiveSigs = Array.isArray(activeSignatures)
     ? [...activeSignatures]
@@ -754,20 +1153,49 @@ export function buildOrderPdfBuffer(
       sigRows.push(resolvedActiveSigs.slice(3, 6));
     }
     for (const row of sigRows) {
-      ensureSpace(46);
-      y -= 12;
+      const decodedRow = row.map((sig) => ({
+        sig,
+        decoded: decodeImageDataUrlForPdf(sig.image_data_url),
+      }));
+      const hasAnyImage = decodedRow.some((item) => item.decoded !== null);
+      const rowBoxH = hasAnyImage ? 62 : 34;
+
+      ensureSpace(rowBoxH + 14);
+      y -= 10;
+      const rowBottom = y - rowBoxH;
       const colW = CONTENT_W / row.length;
-      const sigLineY = y - 10;
-      row.forEach((sig, colIdx) => {
+
+      decodedRow.forEach(({ sig, decoded }, colIdx) => {
         const colLeft = M_LEFT + colIdx * colW;
-        const linePad = Math.min(24, colW * 0.14);
-        drawLine(colLeft + linePad, sigLineY, colLeft + colW - linePad, sigLineY, NAVY_STROKE, 0.7);
-        const label = toPlainAsciiPdf(sig.name || 'Responsavel Tecnico');
-        const labelW = estimateHelveticaWidth(label, 7.6, true);
-        const centerX = colLeft + Math.max(4, (colW - labelW) / 2);
-        drawText(label, centerX, sigLineY - 11, 7.6, true, NAVY_FILL);
+        if (decoded) {
+          const imgName = `Im${pdfImages.length + 1}`;
+          pdfImages.push({ name: imgName, image: decoded });
+
+          const maxW = Math.min(165, colW - 14);
+          const maxH = 56;
+          const scale = Math.min(maxW / decoded.width, maxH / decoded.height);
+          const drawW = Math.max(1, decoded.width * scale);
+          const drawH = Math.max(1, decoded.height * scale);
+          const drawX = colLeft + (colW - drawW) / 2;
+          const drawY = rowBottom + (rowBoxH - drawH) / 2;
+
+          cmds.push(
+            `q ${drawW.toFixed(2)} 0 0 ${drawH.toFixed(2)} ${drawX.toFixed(2)} ${drawY.toFixed(
+              2
+            )} cm /${imgName} Do Q`
+          );
+        } else {
+          const sigLineY = rowBottom + 16;
+          const linePad = Math.min(24, colW * 0.14);
+          drawLine(colLeft + linePad, sigLineY, colLeft + colW - linePad, sigLineY, NAVY_STROKE, 0.7);
+          const label = toPlainAsciiPdf(sig.name || 'Responsavel Tecnico');
+          const labelW = estimateHelveticaWidth(label, 7.6, true);
+          const centerX = colLeft + Math.max(4, (colW - labelW) / 2);
+          drawText(label, centerX, sigLineY - 11, 7.6, true, NAVY_FILL);
+        }
       });
-      y -= 32;
+
+      y = rowBottom - 4;
     }
   } else if (activeSignatures === undefined) {
     ensureSpace(34);
@@ -835,51 +1263,91 @@ export function buildOrderPdfBuffer(
     );
   }
 
-  // Assemble PDF 1.4 objects with Helvetica & Helvetica-Bold
-  const objects: string[] = [];
+  // Assemble PDF 1.4 binary objects with Helvetica, Helvetica-Bold & embedded Image XObjects
+  const objectBuffers: Buffer[] = [];
   const pageObjectIds: number[] = [];
   const contentObjectIds: number[] = [];
+  const imageObjectIds: number[] = [];
   let nextObjId = 5;
 
   for (let i = 0; i < totalPages; i++) {
     pageObjectIds.push(nextObjId++);
     contentObjectIds.push(nextObjId++);
   }
+  for (let i = 0; i < pdfImages.length; i++) {
+    imageObjectIds.push(nextObjId++);
+  }
 
-  objects[1] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n';
-  objects[2] = `2 0 obj\n<< /Type /Pages /Kids [${pageObjectIds
-    .map((id) => `${id} 0 R`)
-    .join(' ')}] /Count ${pageObjectIds.length} >>\nendobj\n`;
-  objects[3] = '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n';
-  objects[4] = '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n';
+  objectBuffers[1] = Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'latin1');
+  objectBuffers[2] = Buffer.from(
+    `2 0 obj\n<< /Type /Pages /Kids [${pageObjectIds
+      .map((id) => `${id} 0 R`)
+      .join(' ')}] /Count ${pageObjectIds.length} >>\nendobj\n`,
+    'latin1'
+  );
+  objectBuffers[3] = Buffer.from(
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    'latin1'
+  );
+  objectBuffers[4] = Buffer.from(
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+    'latin1'
+  );
+
+  const xObjectDict =
+    pdfImages.length > 0
+      ? ` /XObject << ${pdfImages
+          .map((item, idx) => `/${item.name} ${imageObjectIds[idx]} 0 R`)
+          .join(' ')} >>`
+      : '';
 
   for (let i = 0; i < totalPages; i++) {
     const pId = pageObjectIds[i];
     const cId = contentObjectIds[i];
     const stream = pages[i].join('\n') + '\n';
+    const streamBuf = Buffer.from(stream, 'latin1');
 
-    objects[pId] = `${pId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cId} 0 R >>\nendobj\n`;
-    objects[cId] = `${cId} 0 obj\n<< /Length ${Buffer.byteLength(
-      stream,
+    objectBuffers[pId] = Buffer.from(
+      `${pId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xObjectDict} >> /Contents ${cId} 0 R >>\nendobj\n`,
       'latin1'
-    )} >>\nstream\n${stream}endstream\nendobj\n`;
+    );
+    objectBuffers[cId] = Buffer.concat([
+      Buffer.from(`${cId} 0 obj\n<< /Length ${streamBuf.length} >>\nstream\n`, 'latin1'),
+      streamBuf,
+      Buffer.from('endstream\nendobj\n', 'latin1'),
+    ]);
   }
 
-  let pdf = '%PDF-1.4\n';
+  for (let i = 0; i < pdfImages.length; i++) {
+    const imgId = imageObjectIds[i];
+    const { image } = pdfImages[i];
+    const header = `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace ${image.colorSpace} /BitsPerComponent ${image.bitsPerComponent} /Filter ${image.filter} /Length ${image.data.length} >>\nstream\n`;
+    objectBuffers[imgId] = Buffer.concat([
+      Buffer.from(header, 'latin1'),
+      image.data,
+      Buffer.from('\nendstream\nendobj\n', 'latin1'),
+    ]);
+  }
+
+  const pdfChunks: Buffer[] = [Buffer.from('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n', 'latin1')];
+  let byteOffset = pdfChunks[0].length;
   const offsets: number[] = [0];
+
   for (let id = 1; id < nextObjId; id++) {
-    offsets[id] = Buffer.byteLength(pdf, 'latin1');
-    pdf += objects[id];
+    offsets[id] = byteOffset;
+    pdfChunks.push(objectBuffers[id]);
+    byteOffset += objectBuffers[id].length;
   }
 
-  const xrefPos = Buffer.byteLength(pdf, 'latin1');
-  pdf += `xref\n0 ${nextObjId}\n0000000000 65535 f \n`;
+  const xrefPos = byteOffset;
+  let trailerStr = `xref\n0 ${nextObjId}\n0000000000 65535 f \n`;
   for (let id = 1; id < nextObjId; id++) {
-    pdf += `${String(offsets[id]).padStart(10, '0')} 00000 n \n`;
+    trailerStr += `${String(offsets[id]).padStart(10, '0')} 00000 n \n`;
   }
-  pdf += `trailer\n<< /Size ${nextObjId} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  trailerStr += `trailer\n<< /Size ${nextObjId} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  pdfChunks.push(Buffer.from(trailerStr, 'latin1'));
 
-  return Buffer.from(pdf, 'latin1');
+  return Buffer.concat(pdfChunks);
 }
 
 /**

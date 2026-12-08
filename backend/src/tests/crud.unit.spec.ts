@@ -7,12 +7,18 @@ import { PriceTableUseCases } from '../application/use-cases/PriceTableUseCases'
 import { PublicAndPortalUseCases } from '../application/use-cases/PublicAndPortalUseCases';
 import { ReferenceAndTemplateUseCases } from '../application/use-cases/ReferenceAndTemplateUseCases';
 import { SignatureUseCases } from '../application/use-cases/SignatureUseCases';
+import { ReferenceResolverService } from '../domain/services/ReferenceResolverService';
 import {
   ReportRendererService,
   buildSignaturesBlockHtml,
+  resolveSideBySideReference,
 } from '../domain/services/ReportRendererService';
 import { HybridVetLifeRepository } from '../infrastructure/repositories/HybridVetLifeRepository';
-import { buildThermalLabelsPdfBuffer } from '../utils/pdfStorage';
+import {
+  buildOrderPdfBuffer,
+  buildThermalLabelsPdfBuffer,
+  decodeImageDataUrlForPdf,
+} from '../utils/pdfStorage';
 
 /**
  * In-process Express HTTP dispatcher (supports JSON & binary Buffer responses).
@@ -958,10 +964,260 @@ async function runCrudUnitTests(): Promise<void> {
     assert.ok(rendered.includes('<strong>Achado rico</strong>'), 'rich_report_html não deve ser escapado');
     assert.ok(rendered.includes('data:image/png;base64,AAAA'), 'Assinatura ativa deve ser renderizada no rodapé');
     assert.ok(!rendered.includes('{{assinaturas}}'), 'Tag {{assinaturas}} deve ser substituída');
-    console.log('✅ [13/13] Unit Test: Exam Fields/Templates (195 exames) & ReportRendererService (rich_report_html + {{assinaturas}})');
+    console.log('✅ [13/14] Unit Test: Exam Fields/Templates (195 exames) & ReportRendererService (rich_report_html + {{assinaturas}})');
   }
 
-  console.log('\n🎉 TODOS OS 13 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 14. UNIT TEST: BUGS 1, 2, 3, 4 (REFS INDIVIDUAIS, HEMOGRAMA GRID, PDF SIGNATURES)
+  // =========================================================================
+  {
+    const refResolver = new ReferenceResolverService();
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+
+    // 14a. Bioquímica [01CAT]: ALT/ TGP (com espaço), CREATININA, Fosfatase Alcalina, Uréia
+    const catRefs = [
+      {
+        id: 'ref-alt-ind',
+        exam_id: 'exam-01cat',
+        parameter_name: 'ALT/TGP',
+        species: 'Felino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: '21 - 102 U/L',
+      },
+      {
+        id: 'ref-creat-ind',
+        exam_id: 'exam-01cat',
+        parameter_name: 'CREATININA',
+        species: 'Felino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: '0,5 - 1,5 mg/dL',
+      },
+      {
+        id: 'ref-01cat-block',
+        exam_id: 'exam-01cat',
+        parameter_name: 'Perfil 01CAT',
+        species: 'Felino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: 'Fosfatase Alcalina: 10 - 80 U/L | Uréia: 30 - 65 mg/dL',
+      },
+    ];
+
+    const catSnapshot = refResolver.buildReferenceSnapshotText(catRefs);
+    assert.ok(catSnapshot.includes('ALT/TGP: 21 - 102 U/L'), 'Snapshot deve prefixar parameter_name de ref individual ALT/TGP');
+    assert.ok(catSnapshot.includes('CREATININA: 0,5 - 1,5 mg/dL'), 'Snapshot deve prefixar parameter_name de ref individual CREATININA');
+
+    assert.strictEqual(
+      resolveSideBySideReference('alt_tgp', 'ALT/ TGP', catSnapshot, catRefs),
+      '21 - 102 U/L',
+      'ALT/ TGP (com espaço) deve casar com ALT/TGP sem vazar o bloco'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('creatinina', 'Creatinina', catSnapshot, catRefs),
+      '0,5 - 1,5 mg/dL',
+      'Creatinina deve casar com CREATININA sem vazar o bloco'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('fosfatase_alcalina', 'Fosfatase Alcalina', catSnapshot, catRefs),
+      '10 - 80 U/L'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('ureia', 'Uréia', catSnapshot, catRefs),
+      '30 - 65 mg/dL'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('parametro_inexistente', 'Parâmetro Sem Ref', catSnapshot, catRefs),
+      '—',
+      'Parâmetro sem correspondência nunca deve vazar o bloco inteiro'
+    );
+
+    // Também testa snapshot legado (sem parameter_name prefixado no texto) usando matched_references
+    const legacySnapshot =
+      '[Felino | Sexo: Ambos | Idade: 0 a 9125 dias] 21 - 102 U/L\n' +
+      '[Felino | Sexo: Ambos | Idade: 0 a 9125 dias] 0,5 - 1,5 mg/dL\n' +
+      '[Felino | Sexo: Ambos | Idade: 0 a 9125 dias] Fosfatase Alcalina: 10 - 80 U/L | Uréia: 30 - 65 mg/dL';
+    assert.strictEqual(
+      resolveSideBySideReference('alt_tgp', 'ALT/ TGP', legacySnapshot, catRefs),
+      '21 - 102 U/L',
+      'Snapshot legado deve resolver ALT/ TGP via matched_references'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('creatinina', 'Creatinina', legacySnapshot, catRefs),
+      '0,5 - 1,5 mg/dL',
+      'Snapshot legado deve resolver Creatinina via matched_references'
+    );
+
+    // Cross-exam individual reference lookup via resolveReferencesForPatient(examContext)
+    const crossExamRefs = refResolver.resolveReferencesForPatient(
+      [
+        { ...catRefs[0], exam_id: 'exam-standalone-alt' },
+        { ...catRefs[1], exam_id: 'exam-standalone-creat' },
+        catRefs[2],
+      ],
+      'exam-01cat',
+      'Felino',
+      'Ambos',
+      730,
+      {
+        inputFields: [
+          { id: 'f1', exam_id: 'exam-01cat', field_name: 'alt_tgp', field_label: 'ALT/ TGP', field_type: 'number', unit: 'U/L', options: [], is_required: true, display_order: 1 },
+          { id: 'f2', exam_id: 'exam-01cat', field_name: 'creatinina', field_label: 'Creatinina', field_type: 'number', unit: 'mg/dL', options: [], is_required: true, display_order: 2 },
+          { id: 'f3', exam_id: 'exam-01cat', field_name: 'fosfatase_alcalina', field_label: 'Fosfatase Alcalina', field_type: 'number', unit: 'U/L', options: [], is_required: true, display_order: 3 },
+          { id: 'f4', exam_id: 'exam-01cat', field_name: 'ureia', field_label: 'Uréia', field_type: 'number', unit: 'mg/dL', options: [], is_required: true, display_order: 4 },
+        ],
+      }
+    );
+    assert.strictEqual(crossExamRefs.length, 3, 'Deve complementar perfil 01CAT com refs individuais de ALT/TGP e CREATININA');
+
+    // 14b. Hemograma Completo: Hemácias <-> Eritrócitos, siglas V.C.M./H.C.M/C.H.C.M., e observações sem vazamento
+    const hemoSnapshot =
+      '[Canino | Sexo: Ambos | Idade: 366 a 9125 dias] ' +
+      'Eritrócitos: 5,5 a 8,5 milhões/µL | Hemoglobina: 12,0 a 18,0 g/dL | Hematócrito: 37 a 55% | ' +
+      'VCM: 60 a 77 fL | HCM: 19 a 24 pg | CHCM: 32 a 36% | Plaquetas: 175 a 500 mil/µL | ' +
+      'Leucócitos Totais: 6.000 a 17.000 /µL | Bastonetes: 0 - 3% | Segmentados: 60 - 77% | ' +
+      'Proteína Plasmática: 6,0 a 8,0 g/dL';
+
+    assert.strictEqual(
+      resolveSideBySideReference('hemacias', 'Hemácias', hemoSnapshot),
+      '5,5 a 8,5 milhões/µL',
+      'Hemácias deve casar com Eritrócitos na referência'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('vcm', 'V.C.M.', hemoSnapshot),
+      '60 a 77 fL'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('hcm', 'H.C.M', hemoSnapshot),
+      '19 a 24 pg'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('chcm', 'C.H.C.M.', hemoSnapshot),
+      '32 a 36%'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('observacao_eritrograma', 'Observação Eritrograma', hemoSnapshot),
+      '—',
+      'Observação Eritrograma nunca deve vazar o bloco de referências'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('observacao_leucograma', 'Observação Leucograma', hemoSnapshot),
+      '—',
+      'Observação Leucograma nunca deve vazar o bloco de referências'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('material', 'Material', hemoSnapshot),
+      '—'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('metodo', 'Método', hemoSnapshot),
+      '—'
+    );
+
+    // 14c. Hemograma Completo alinhamento vertical no HTML e no PDF
+    const hemoExam = (await examUC.listExams()).find((e) => e.code === '057')!;
+    const hemoResult = {
+      id: 'res-hemo-align',
+      order_id: baseOrder.id,
+      exam_id: hemoExam.id,
+      exam: hemoExam,
+      applied_price: 55,
+      dynamic_content: {
+        eritrocitos: '6,8',
+        hemoglobina: '15,2',
+        hematocrito: '45',
+        vcm: '66,2',
+        observacao_eritrograma: 'Normocitose e normocromia.',
+        plaquetas: '280.000',
+        leucocitos_totais: '9.400',
+        bastonetes_rel: '1',
+        bastonetes_abs: '94',
+        segmentados_rel: '68',
+        segmentados_abs: '6.392',
+        observacao_leucograma: 'Sem alterações tóxicas.',
+        proteinas_plasmaticas: '6,8',
+      },
+      reference_snapshot: hemoSnapshot,
+      rich_report_html: null,
+      attachments: [],
+      pdf_url: null,
+      released_at: new Date().toISOString(),
+      released_by: 'usr-biomed-001',
+    };
+
+    const hemoHtml = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: hemoExam,
+      result: hemoResult,
+    });
+    assert.ok(hemoHtml.includes('vetlife-hemograma-table'), 'HTML do Hemograma deve usar tabela alinhada de 4 colunas');
+    assert.ok(hemoHtml.includes('table-layout:fixed'), 'Tabela do Hemograma deve usar table-layout:fixed');
+    assert.ok(hemoHtml.includes('ERITROGRAMA') && hemoHtml.includes('PLAQUETAS') && hemoHtml.includes('LEUCOGRAMA') && hemoHtml.includes('PROTEÍNA PLASMÁTICA'));
+    assert.ok(hemoHtml.includes('5,5 a 8,5 milhões/µL'), 'HTML do Hemograma deve casar Hemácias com Eritrócitos');
+    // Verifica que a linha de Observação Eritrograma tem '—' na coluna de referência (sem vazar o bloco)
+    const obsRowMatch = hemoHtml.match(/Observação Eritrograma[\s\S]*?<\/tr>/);
+    assert.ok(obsRowMatch && !obsRowMatch[0].includes('Eritrócitos:'), 'Observação Eritrograma no HTML não deve vazar referência');
+
+    // 14d. PDF buildOrderPdfBuffer: Hemograma alinhado + Imagens de assinatura (PNG & JPEG XObjects)
+    const samplePng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const decodedPng = decodeImageDataUrlForPdf(samplePng);
+    assert.ok(decodedPng && decodedPng.width === 1 && decodedPng.height === 1 && decodedPng.filter === '/FlateDecode');
+
+    const sigKerollyn = {
+      id: 'sig-kerollyn',
+      name: 'Kerollyn',
+      image_data_url: samplePng,
+      is_active: true,
+      display_order: 0,
+      created_at: new Date().toISOString(),
+    };
+    const sigRogerio = {
+      id: 'sig-rogerio',
+      name: 'Rogério',
+      image_data_url: samplePng,
+      is_active: true,
+      display_order: 1,
+      created_at: new Date().toISOString(),
+    };
+    const sigInactive = {
+      id: 'sig-inactive',
+      name: 'Inativa',
+      image_data_url: samplePng,
+      is_active: false,
+      display_order: 2,
+      created_at: new Date().toISOString(),
+    };
+
+    const hemoPdfBuf = buildOrderPdfBuffer(
+      { ...baseOrder, results: [hemoResult] },
+      hemoResult.id,
+      [sigKerollyn, sigRogerio, sigInactive]
+    );
+    const hemoPdfStr = hemoPdfBuf.toString('latin1');
+    assert.ok(hemoPdfStr.startsWith('%PDF-1.4'), 'PDF deve iniciar com %PDF-1.4');
+    assert.ok(hemoPdfStr.includes('ERITROGRAMA') && hemoPdfStr.includes('PLAQUETAS') && hemoPdfStr.includes('LEUCOGRAMA') && hemoPdfStr.includes('PROTEINA PLASMATICA'), 'PDF do Hemograma deve conter seções alinhadas');
+    assert.ok(hemoPdfStr.includes('/Type /XObject /Subtype /Image'), 'PDF deve embutir imagens de assinatura como Image XObject');
+    assert.ok(hemoPdfStr.includes('/Im1') && hemoPdfStr.includes('/Im2'), 'PDF deve registrar XObjects /Im1 e /Im2 para Kerollyn e Rogério');
+    assert.ok(!hemoPdfStr.includes('/Im3'), 'Assinatura inativa não deve ser embutida no PDF');
+    assert.ok(hemoPdfStr.includes('/Im1 Do') && hemoPdfStr.includes('/Im2 Do'), 'PDF deve desenhar /Im1 e /Im2 no stream da página');
+    assert.ok(!hemoPdfStr.includes('(Kerollyn) Tj'), 'Quando imagem da assinatura é embutida, não deve duplicar nome em texto');
+    assert.ok(!hemoPdfStr.includes('(Rogerio) Tj'), 'Quando imagem da assinatura é embutida, não deve duplicar nome em texto');
+
+    console.log('✅ [14/14] Unit Test: Referências individuais sem vazamento, Hemograma alinhado e Assinaturas PNG/JPEG no PDF');
+  }
+
+  console.log('\n🎉 TODOS OS 14 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

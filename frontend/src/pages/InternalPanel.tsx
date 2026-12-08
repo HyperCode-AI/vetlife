@@ -58,14 +58,17 @@ import {
 } from '../types';
 import {
   api,
+  buildReferenceSnapshotFromRefs,
   calculatePatientAgeDays,
   decodeHtmlEntities,
   DEFAULT_MERGED_REPORT_TEMPLATE,
+  enrichReferenceSnapshotWithIndividualExams,
   formatAgeLabel,
   formatReferenceLinesHtml,
   parseTubeTypeToLabelTemplates,
   renderReportHtmlWithDynamicTags,
   resolveReferenceForPatient,
+  resolveReferencesForPatient,
   resolveSideBySideReference,
 } from '../services/api';
 import { RichHtmlEditor } from '../components/RichHtmlEditor';
@@ -744,6 +747,13 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         const resolvedFields = [...resolvedFieldsRaw].sort(
           (a, b) => (a.display_order ?? 999) - (b.display_order ?? 999)
         );
+        const matchedRefs = resolveReferencesForPatient(
+          references,
+          r.exam_id,
+          species,
+          gender,
+          ageDays
+        );
         const matchedRef = resolveReferenceForPatient(
           references,
           r.exam_id,
@@ -751,8 +761,22 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           gender,
           ageDays
         );
-        const resolvedRefSnapshot =
-          matchedRef?.reference_text_content || r.reference_snapshot;
+        const baseRefSnapshot =
+          buildReferenceSnapshotFromRefs(matchedRefs) ||
+          matchedRef?.reference_text_content ||
+          buildReferenceSnapshotFromRefs(r.matched_references) ||
+          r.reference_snapshot ||
+          '';
+        const resolvedRefSnapshot = enrichReferenceSnapshotWithIndividualExams(
+          baseRefSnapshot,
+          resolvedFields,
+          exams,
+          references,
+          species,
+          gender,
+          ageDays,
+          r.exam_id
+        );
         const isLiveTarget = Boolean(liveEdit?.resultId && r.id === liveEdit.resultId);
         const rawDynamic = isLiveTarget
           ? liveEdit?.dynamicValues || {}
@@ -769,7 +793,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           section: r.section || examMeta?.section,
           input_fields: resolvedFields,
           matched_reference: matchedRef || r.matched_reference || null,
-          reference_snapshot: resolvedRefSnapshot,
+          matched_references: matchedRefs.length > 0 ? matchedRefs : r.matched_references,
+          reference_snapshot: resolvedRefSnapshot || r.reference_snapshot,
           dynamic_content: sanitizeDynamicContent(rawDynamic),
           rich_report_html: resolvedRichHtml,
           attachments: isLiveTarget ? liveEdit?.attachments || [] : r.attachments,
@@ -1581,16 +1606,53 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const currentExamMeta =
     exams.find((e) => e.id === currentResultItem?.exam_id) || currentResultItem?.exam;
 
-  const matchedRefForCurrentResult =
-    currentOrder && currentResultItem?.exam_id
-      ? resolveReferenceForPatient(
-          references,
-          currentResultItem.exam_id,
-          currentOrder.patient?.species || 'Canino',
-          currentOrder.patient?.gender || 'M',
-          calculatePatientAgeDays(currentOrder.patient?.birth_date, currentOrder.patient?.age_days)
-        )
-      : null;
+  const matchedRefForCurrentResult = (() => {
+    if (!currentOrder || !currentResultItem?.exam_id) return null;
+    const species = currentOrder.patient?.species || 'Canino';
+    const gender = currentOrder.patient?.gender || 'M';
+    const ageDays = calculatePatientAgeDays(
+      currentOrder.patient?.birth_date,
+      currentOrder.patient?.age_days
+    );
+    const baseRef = resolveReferenceForPatient(
+      references,
+      currentResultItem.exam_id,
+      species,
+      gender,
+      ageDays
+    );
+    const currentFields =
+      (currentExamMeta?.input_fields && currentExamMeta.input_fields.length > 0
+        ? currentExamMeta.input_fields
+        : currentResultItem.input_fields) || [];
+    const baseText =
+      baseRef?.reference_text_content ||
+      buildReferenceSnapshotFromRefs(currentResultItem.matched_references) ||
+      currentResultItem.reference_snapshot ||
+      '';
+    const enrichedText = enrichReferenceSnapshotWithIndividualExams(
+      baseText,
+      currentFields,
+      exams,
+      references,
+      species,
+      gender,
+      ageDays,
+      currentResultItem.exam_id
+    );
+    if (!baseRef && !enrichedText) return null;
+    return baseRef
+      ? { ...baseRef, reference_text_content: enrichedText || baseRef.reference_text_content }
+      : {
+          id: `enriched-${currentResultItem.exam_id}`,
+          exam_id: currentResultItem.exam_id,
+          species,
+          gender,
+          min_age_days: 0,
+          max_age_days: 9125,
+          reference_text_content: enrichedText,
+        };
+  })();
 
   const normalizeRichHtmlForSave = (html: string): string | null => {
     const trimmed = String(html || '').trim();

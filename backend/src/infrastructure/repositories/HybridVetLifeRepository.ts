@@ -1652,7 +1652,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           exam.id,
           patient.species,
           patient.gender,
-          patient.age_days || 365
+          patient.age_days || 365,
+          { inputFields: exam.input_fields, allExams: this.state.exams }
         );
         const refSnapshot =
           r.reference_snapshot ||
@@ -1723,7 +1724,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           this.listExamReferences(),
           this.listReportTemplates(),
           this.listPriceTables(),
-          this.listSignatures(true),
+          this.listSignatures(true).catch(() => [] as Signature[]),
         ]);
 
       const patMap = new Map((rawPatients || []).map((p: any) => [p.id, this.referenceResolver.enrichPatientWithAge(p as Patient)]));
@@ -1749,7 +1750,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
                   exam.id,
                   patient.species,
                   patient.gender,
-                  patient.age_days || 365
+                  patient.age_days || 365,
+                  { inputFields: exam.input_fields, allExams: exams }
                 )
                 : [];
             const refSnapshot =
@@ -2622,15 +2624,19 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       });
   }
 
-  private isMissingTableError(err: { code?: string; message?: string } | null): boolean {
-    if (!err) return false;
+  private formatSignaturesDbError(err: { code?: string; message?: string }): Error {
     const msg = String(err.message || '');
-    return (
+    const isMissingTable =
       err.code === '42P01' ||
       err.code === 'PGRST205' ||
       /relation .*signatures.* does not exist/i.test(msg) ||
-      /could not find the table .*signatures/i.test(msg)
-    );
+      /could not find the table .*signatures/i.test(msg);
+    if (isMissingTable) {
+      return new Error(
+        "A tabela 'public.signatures' não existe no Supabase. Aplique a migration de assinaturas no banco antes de cadastrar assinaturas."
+      );
+    }
+    return new Error(msg || 'Erro ao acessar a tabela de assinaturas no Supabase.');
   }
 
   public async listSignatures(activeOnly = false): Promise<Signature[]> {
@@ -2645,12 +2651,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         query = query.eq('is_active', true);
       }
       const { data, error } = await query;
-      if (!error && data) {
-        return this.getSortedSignatures(data as Signature[], activeOnly);
+      if (error) {
+        throw this.formatSignaturesDbError(error);
       }
-      if (error && !this.isMissingTableError(error)) {
-        throw new Error(error.message);
-      }
+      return this.getSortedSignatures((data || []) as Signature[], activeOnly);
     }
     return this.getSortedSignatures(this.state.signatures || [], activeOnly);
   }
@@ -2663,12 +2667,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         .select('*')
         .eq('id', id)
         .maybeSingle();
-      if (!error) {
-        return (data as Signature) || null;
+      if (error) {
+        throw this.formatSignaturesDbError(error);
       }
-      if (!this.isMissingTableError(error)) {
-        throw new Error(error.message);
-      }
+      return (data as Signature) || null;
     }
     return (this.state.signatures || []).find((s) => s.id === id) || null;
   }
@@ -2698,12 +2700,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         })
         .select('*')
         .single();
-      if (!error && inserted) {
-        return inserted as Signature;
+      if (error || !inserted) {
+        throw this.formatSignaturesDbError(error || { message: 'Falha ao persistir assinatura no Supabase.' });
       }
-      if (error && !this.isMissingTableError(error)) {
-        throw new Error(error.message);
-      }
+      return inserted as Signature;
     }
 
     if (!Array.isArray(this.state.signatures)) {
@@ -2731,12 +2731,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         .eq('id', id)
         .select('*')
         .single();
-      if (!error && updated) {
-        return updated as Signature;
+      if (error || !updated) {
+        throw this.formatSignaturesDbError(error || { message: 'Falha ao atualizar assinatura no Supabase.' });
       }
-      if (error && !this.isMissingTableError(error)) {
-        throw new Error(error.message);
-      }
+      return updated as Signature;
     }
 
     if (!Array.isArray(this.state.signatures)) {
@@ -2759,13 +2757,11 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     const sb = getSupabaseClient();
     if (sb) {
       const { error } = await sb.from('signatures').delete().eq('id', id);
-      if (!error) {
-        this.state.signatures = (this.state.signatures || []).filter((s) => s.id !== id);
-        return;
+      if (error) {
+        throw this.formatSignaturesDbError(error);
       }
-      if (!this.isMissingTableError(error)) {
-        throw new Error(error.message);
-      }
+      this.state.signatures = (this.state.signatures || []).filter((s) => s.id !== id);
+      return;
     }
 
     if (!Array.isArray(this.state.signatures)) {
