@@ -914,7 +914,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
         <div className="bg-[#f8fafc] border border-slate-200 p-3 sm:p-4 rounded-[20px] sm:rounded-[22px] max-h-[720px] overflow-y-auto overflow-x-hidden">
           <div
-            className="vetlife-live-preview w-full max-w-full overflow-hidden box-border bg-white rounded-2xl p-3.5 sm:p-5 shadow-sm border border-slate-100 text-[12px] sm:text-[13px]"
+            className="vetlife-live-preview w-full max-w-full min-h-[660px] flex flex-col overflow-hidden box-border bg-white rounded-2xl p-3.5 sm:p-5 shadow-sm border border-slate-100 text-[12px] sm:text-[13px] [&>.vetlife-report-root]:flex-1 [&>.vetlife-report-root]:min-h-[620px]"
             dangerouslySetInnerHTML={{
               __html: livePreviewHtml,
             }}

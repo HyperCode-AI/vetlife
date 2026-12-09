@@ -280,18 +280,122 @@ export function decodeImageDataUrlForPdf(dataUrl?: string | null): PdfEmbeddedIm
 
 const localPdfStore = new Map<string, Buffer>();
 
+const CP1252_SPECIAL_MAP: Record<number, number> = {
+  0x20ac: 0x80, // €
+  0x201a: 0x82, // ‚
+  0x0192: 0x83, // ƒ
+  0x201e: 0x84, // „
+  0x2026: 0x85, // …
+  0x2020: 0x86, // †
+  0x2021: 0x87, // ‡
+  0x02c6: 0x88, // ˆ
+  0x2030: 0x89, // ‰
+  0x0160: 0x8a, // Š
+  0x2039: 0x8b, // ‹
+  0x0152: 0x8c, // Œ
+  0x017d: 0x8e, // Ž
+  0x2018: 0x91, // ‘
+  0x2019: 0x92, // ’
+  0x201c: 0x93, // “
+  0x201d: 0x94, // ”
+  0x2022: 0x95, // •
+  0x2013: 0x96, // –
+  0x2014: 0x97, // —
+  0x02dc: 0x98, // ˜
+  0x2122: 0x99, // ™
+  0x0161: 0x9a, // š
+  0x203a: 0x9b, // ›
+  0x0153: 0x9c, // œ
+  0x017e: 0x9e, // ž
+  0x0178: 0x9f, // Ÿ
+  0x03bc: 0xb5, // Greek μ -> micro sign µ (WinAnsi 0xB5)
+};
+
+function unicodeCodePointToWinAnsiByte(cp: number): number | null {
+  if (cp >= 0x20 && cp <= 0x7e) return cp;
+  if (cp >= 0xa0 && cp <= 0xff) return cp;
+  const mapped = CP1252_SPECIAL_MAP[cp];
+  return mapped !== undefined ? mapped : null;
+}
+
+/**
+ * Normaliza texto HTML/Unicode para texto limpo compatível com WinAnsi (CP1252),
+ * preservando integralmente toda acentuação em português e símbolos clínicos (º, ª, °, ², ³, µ, –, —, •).
+ */
+function toPlainPdfText(input: string): string {
+  const withoutControls = stripFormControlsToText(String(input || ''));
+  const decoded = decodeHtmlEntities(withoutControls.replace(/<[^>]+>/g, ' '))
+    .replace(/\u2264/g, '<=')
+    .replace(/\u2265/g, '>=')
+    .replace(/\u03bc/g, '\u00b5') // Greek μ -> µ
+    .normalize('NFC');
+
+  let out = '';
+  for (const ch of decoded) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
+      out += ' ';
+      continue;
+    }
+    if (unicodeCodePointToWinAnsiByte(cp) !== null) {
+      out += ch;
+      continue;
+    }
+    // Fallback seguro apenas para caracteres realmente fora do CP1252
+    const asciiFallback = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (asciiFallback && /^[\x20-\x7E]+$/.test(asciiFallback)) {
+      out += asciiFallback;
+    } else {
+      out += ' ';
+    }
+  }
+
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Codifica uma string Unicode como literal PDF 1.4 em WinAnsiEncoding (CP1252),
+ * usando escapes octais \ooo para bytes >= 0x80 (ex.: ç -> \347, ã -> \343, é -> \351).
+ */
+export function encodePdfWinAnsiLiteral(plain: string): string {
+  const normalized = String(plain || '').normalize('NFC');
+  let out = '';
+  for (const ch of normalized) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    let byte = unicodeCodePointToWinAnsiByte(cp);
+    if (byte === null) {
+      const asciiFallback = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      if (asciiFallback && asciiFallback.length === 1) {
+        byte = unicodeCodePointToWinAnsiByte(asciiFallback.codePointAt(0)!);
+      }
+    }
+    if (byte === null) {
+      out += ' ';
+      continue;
+    }
+    if (byte === 0x5c) {
+      out += '\\\\';
+    } else if (byte === 0x28) {
+      out += '\\(';
+    } else if (byte === 0x29) {
+      out += '\\)';
+    } else if (byte >= 0x80) {
+      out += `\\${byte.toString(8).padStart(3, '0')}`;
+    } else {
+      out += String.fromCharCode(byte);
+    }
+  }
+  return out;
+}
+
 function sanitizePdfText(input: string): string {
-  return String(input || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\x20-\x7E]/g, ' ')
-    .replace(/\\/g, '\\\\')
-    .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)');
+  return encodePdfWinAnsiLiteral(toPlainPdfText(input));
 }
 
 function wrapLine(text: string, maxChars = 92): string[] {
-  const clean = sanitizePdfText(text);
+  const clean = toPlainPdfText(text);
   if (clean.length <= maxChars) return [clean];
   const words = clean.split(' ');
   const out: string[] = [];
@@ -309,34 +413,24 @@ function wrapLine(text: string, maxChars = 92): string[] {
 }
 
 function toPlainAsciiPdf(input: string): string {
-  const withoutControls = stripFormControlsToText(String(input || ''));
-  return decodeHtmlEntities(withoutControls.replace(/<[^>]+>/g, ' '))
-    .replace(/[\u2013\u2014]/g, '-')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\x20-\x7E]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return toPlainPdfText(input);
 }
 
 function escapePdfLiteral(plain: string): string {
-  return plain
-    .replace(/\\/g, '\\\\')
-    .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)');
+  return encodePdfWinAnsiLiteral(plain);
 }
 
 function estimateHelveticaWidth(text: string, fontSize: number, bold = false): number {
   let factor = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if ('ilI1.,:;|\'!` '.includes(ch)) {
+  for (const ch of text) {
+    const base = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '') || ch;
+    if ('ilI1.,:;|\'!` '.includes(base)) {
       factor += 0.28;
-    } else if ('fjrt()[]/\\-'.includes(ch)) {
+    } else if ('fjrt()[]/\\-–'.includes(base)) {
       factor += 0.36;
-    } else if ('MWmw@%'.includes(ch)) {
+    } else if ('MWmw@%—'.includes(base)) {
       factor += 0.85;
-    } else if (ch >= 'A' && ch <= 'Z') {
+    } else if (base >= 'A' && base <= 'Z') {
       factor += 0.70;
     } else {
       factor += 0.56;
@@ -528,7 +622,7 @@ export function buildOrderPdfBuffer(
     order.patient?.gender === 'M'
       ? 'Macho'
       : order.patient?.gender === 'F'
-      ? 'Femea'
+      ? 'Fêmea'
       : toPlainAsciiPdf(order.patient?.gender || '-');
   const patientAge = toPlainAsciiPdf(
     order.patient?.age_label ||
@@ -538,7 +632,7 @@ export function buildOrderPdfBuffer(
   const tutorPhone = toPlainAsciiPdf(order.patient?.tutor_phone || '-');
   const vetName = toPlainAsciiPdf(order.vet?.name || '-');
   const vetCrmv = toPlainAsciiPdf(order.vet?.crmv || '-');
-  const vetClinic = toPlainAsciiPdf(order.vet?.clinic_name || 'Clinica Parceira');
+  const vetClinic = toPlainAsciiPdf(order.vet?.clinic_name || 'Clínica Parceira');
 
   const pages: string[][] = [];
   let cmds: string[] = [];
@@ -622,9 +716,9 @@ export function buildOrderPdfBuffer(
     // Left brand identity with Teal accent bar
     drawRectFill(M_LEFT, 777, 4, 42, TEAL_FILL);
     drawText('VETLIFE', M_LEFT + 10, 804, 18, true, NAVY_FILL);
-    drawText('DIAGNOSTICOS VETERINARIOS', M_LEFT + 10, 791, 9, true, TEAL_FILL);
+    drawText('DIAGNÓSTICOS VETERINÁRIOS', M_LEFT + 10, 791, 9, true, TEAL_FILL);
     drawText(
-      'Laboratorio Clinico Veterinario | Controle de Qualidade PNCQ',
+      'Laboratório Clínico Veterinário | Controle de Qualidade PNCQ',
       M_LEFT + 10,
       780,
       7.2,
@@ -635,7 +729,7 @@ export function buildOrderPdfBuffer(
     // Right-aligned address / WhatsApp / CRMV / Protocolo
     const rightEdge = W - M_RIGHT;
     drawRightText(
-      'R. La Salles, 424 - Mocoquinha, Sao Sebastiao do Paraiso - MG',
+      'R. La Salles, 424 - Mocoquinha, São Sebastião do Paraíso - MG',
       rightEdge,
       812,
       7.2,
@@ -652,7 +746,7 @@ export function buildOrderPdfBuffer(
     );
     drawRightText('Registro CRMV-SP PJ 09842', rightEdge, 790, 7.2, false, TEXT_MUTED);
     drawRightText(
-      `Protocolo: ${protocolCode} | Emissao: ${releaseStr}`,
+      `Protocolo: ${protocolCode} | Emissão: ${releaseStr}`,
       rightEdge,
       779,
       7.4,
@@ -679,11 +773,11 @@ export function buildOrderPdfBuffer(
     drawRectFill(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_FILL);
     drawRectStroke(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_STROKE, 0.5);
     const textY = y - 12.2;
-    drawText('PARAMETRO ANALISADO', M_LEFT + 6, textY, 7.8, true, WHITE_FILL);
+    drawText('PARÂMETRO ANALISADO', M_LEFT + 6, textY, 7.8, true, WHITE_FILL);
     drawText('RESULTADO OBTIDO', M_LEFT + 178, textY, 7.8, true, WHITE_FILL);
     const refHeader =
-      wrapHelveticaText(`VALORES DE REFERENCIA (${speciesLabel})`, CONTENT_W - 298 - 6, 7.8, true)[0] ||
-      'VALORES DE REFERENCIA';
+      wrapHelveticaText(`VALORES DE REFERÊNCIA (${speciesLabel})`, CONTENT_W - 298 - 6, 7.8, true)[0] ||
+      'VALORES DE REFERÊNCIA';
     drawText(refHeader, M_LEFT + 298, textY, 7.8, true, WHITE_FILL);
     y -= rowH;
   };
@@ -700,9 +794,9 @@ export function buildOrderPdfBuffer(
 
   const infoRows: Array<[string, string, string, string]> = [
     ['PACIENTE', patientName, 'PROTOCOLO', protocolCode],
-    ['ESPECIE / RACA', `${patientSpecies} / ${patientBreed}`, 'SEXO / IDADE', `${patientGender} / ${patientAge}`],
+    ['ESPÉCIE / RAÇA', `${patientSpecies} / ${patientBreed}`, 'SEXO / IDADE', `${patientGender} / ${patientAge}`],
     ['TUTOR(A)', tutorName, 'CONTATO', tutorPhone],
-    ['VETERINARIO', `${vetName} (${vetCrmv})`, 'CLINICA / DATA', `${vetClinic} | ${orderDateStr}`],
+    ['VETERINÁRIO', `${vetName} (${vetCrmv})`, 'CLÍNICA / DATA', `${vetClinic} | ${orderDateStr}`],
   ];
 
   infoRows.forEach(([l1, v1, l2, v2], rowIdx) => {
@@ -749,8 +843,8 @@ export function buildOrderPdfBuffer(
   const bannerH = 21;
   drawRectFill(M_LEFT, y - bannerH, CONTENT_W, bannerH, NAVY_FILL);
   const bannerTitle = singleResultId
-    ? 'RESULTADO(S) ANALITICO(S) - LAUDO INDIVIDUAL'
-    : `RESULTADO(S) ANALITICO(S) - LAUDO COMPLETO (${resultsToInclude.length} EXAME(S))`;
+    ? 'RESULTADO(S) ANALÍTICO(S) - LAUDO INDIVIDUAL'
+    : `RESULTADO(S) ANALÍTICO(S) - LAUDO COMPLETO (${resultsToInclude.length} EXAME(S))`;
   drawText(bannerTitle, M_LEFT + 8, y - 14.2, 8.8, true, WHITE_FILL);
   drawRightText(`STATUS: ${statusUpper}`, W - M_RIGHT - 8, y - 14.2, 7.8, true, '0.678 0.929 0.929 rg');
   y -= bannerH + 10;
@@ -841,7 +935,7 @@ export function buildOrderPdfBuffer(
       drawRectFill(M_LEFT, y - 20, CONTENT_W, 20, WHITE_FILL);
       drawRectStroke(M_LEFT, y - 20, CONTENT_W, 20, BORDER_STROKE, 0.5);
       drawText(
-        'Parametros em processamento na bancada tecnica.',
+        'Parâmetros em processamento na bancada técnica.',
         M_LEFT + 8,
         y - 13,
         8.0,
@@ -861,11 +955,11 @@ export function buildOrderPdfBuffer(
         drawRectFill(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_FILL);
         drawRectStroke(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_STROKE, 0.5);
         const textY = y - 12.2;
-        drawText('PARAMETRO ANALISADO', M_LEFT + 6, textY, 7.6, true, WHITE_FILL);
+        drawText('PARÂMETRO ANALISADO', M_LEFT + 6, textY, 7.6, true, WHITE_FILL);
         drawRightText('RESULTADO', M_LEFT + hC1W + hC2W - 6, textY, 7.6, true, WHITE_FILL);
         drawRightText('ABSOLUTO', M_LEFT + hC1W + hC2W + hAbsW - 6, textY, 7.6, true, WHITE_FILL);
         const refHeader =
-          wrapHelveticaText(`REFERENCIA (${speciesLabel})`, hC3W - 12, 7.6, true)[0] || 'REFERENCIA';
+          wrapHelveticaText(`REFERÊNCIA (${speciesLabel})`, hC3W - 12, 7.6, true)[0] || 'REFERÊNCIA';
         drawText(refHeader, M_LEFT + hC1W + hC2W + hAbsW + 6, textY, 7.6, true, WHITE_FILL);
         y -= rowH;
       };
@@ -1063,7 +1157,7 @@ export function buildOrderPdfBuffer(
           let refY = y - 12;
           if (isFirstChunk) {
             drawText(
-              `Valores de Referencia (${patientSpecies}):`,
+              `Valores de Referência (${patientSpecies}):`,
               M_LEFT + 8,
               refY,
               7.5,
@@ -1127,7 +1221,7 @@ export function buildOrderPdfBuffer(
     drawRectFill(M_LEFT, y - obsH, CONTENT_W, obsH, SOFT_TINT_FILL);
     drawRectStroke(M_LEFT, y - obsH, CONTENT_W, obsH, BORDER_STROKE, 0.5);
     drawRectFill(M_LEFT, y - obsH, 3, obsH, NAVY_FILL);
-    drawText('OBSERVACOES CLINICAS / LABORATORIAIS', M_LEFT + 8, y - 12, 7.5, true, NAVY_FILL);
+    drawText('OBSERVAÇÕES CLÍNICAS / LABORATORIAIS', M_LEFT + 8, y - 12, 7.5, true, NAVY_FILL);
     let oy = y - 23;
     for (const ol of obsLines) {
       drawText(ol, M_LEFT + 8, oy, 7.6, false, TEXT_DARK);
@@ -1140,6 +1234,7 @@ export function buildOrderPdfBuffer(
   const pdfImages: Array<{ name: string; image: PdfEmbeddedImage }> = [];
 
   // Dynamic Active Signatures Block (max 6, max 3 per row, max 2 rows centered)
+  // Always anchored to the bottom of the last page, right above the footer rule (y = 88 / BOTTOM_LIMIT = 104).
   const resolvedActiveSigs = Array.isArray(activeSignatures)
     ? [...activeSignatures]
         .filter((s) => s && s.is_active)
@@ -1152,18 +1247,37 @@ export function buildOrderPdfBuffer(
     if (resolvedActiveSigs.length > 3) {
       sigRows.push(resolvedActiveSigs.slice(3, 6));
     }
-    for (const row of sigRows) {
+
+    const preparedRows = sigRows.map((row) => {
       const decodedRow = row.map((sig) => ({
         sig,
         decoded: decodeImageDataUrlForPdf(sig.image_data_url),
       }));
       const hasAnyImage = decodedRow.some((item) => item.decoded !== null);
       const rowBoxH = hasAnyImage ? 62 : 34;
+      return { decodedRow, rowBoxH };
+    });
 
-      ensureSpace(rowBoxH + 14);
-      y -= 10;
+    const rowGap = 8;
+    const totalSigBlockH =
+      preparedRows.reduce((acc, r) => acc + r.rowBoxH, 0) +
+      Math.max(0, preparedRows.length - 1) * rowGap +
+      10;
+
+    // Se o bloco completo de assinaturas não couber na página atual, abre nova página
+    ensureSpace(totalSigBlockH);
+
+    // Ancora o bloco de assinaturas na base da última página (acima do rodapé institucional)
+    const anchoredTopY = BOTTOM_LIMIT + totalSigBlockH;
+    if (y > anchoredTopY) {
+      y = anchoredTopY;
+    }
+
+    for (let rIdx = 0; rIdx < preparedRows.length; rIdx++) {
+      const { decodedRow, rowBoxH } = preparedRows[rIdx];
+      y -= rIdx === 0 ? 6 : rowGap;
       const rowBottom = y - rowBoxH;
-      const colW = CONTENT_W / row.length;
+      const colW = CONTENT_W / decodedRow.length;
 
       decodedRow.forEach(({ sig, decoded }, colIdx) => {
         const colLeft = M_LEFT + colIdx * colW;
@@ -1188,22 +1302,26 @@ export function buildOrderPdfBuffer(
           const sigLineY = rowBottom + 16;
           const linePad = Math.min(24, colW * 0.14);
           drawLine(colLeft + linePad, sigLineY, colLeft + colW - linePad, sigLineY, NAVY_STROKE, 0.7);
-          const label = toPlainAsciiPdf(sig.name || 'Responsavel Tecnico');
+          const label = toPlainAsciiPdf(sig.name || 'Responsável Técnico');
           const labelW = estimateHelveticaWidth(label, 7.6, true);
           const centerX = colLeft + Math.max(4, (colW - labelW) / 2);
           drawText(label, centerX, sigLineY - 11, 7.6, true, NAVY_FILL);
         }
       });
 
-      y = rowBottom - 4;
+      y = rowBottom;
     }
   } else if (activeSignatures === undefined) {
-    ensureSpace(34);
-    y -= 10;
-    const note = 'Documento assinado e validado eletronicamente — VetLife Diagnosticos Veterinarios';
+    const noteBlockH = 26;
+    ensureSpace(noteBlockH);
+    const anchoredTopY = BOTTOM_LIMIT + noteBlockH;
+    if (y > anchoredTopY) {
+      y = anchoredTopY;
+    }
+    const note = 'Documento assinado e validado eletronicamente — VetLife Diagnósticos Veterinários';
     const noteW = estimateHelveticaWidth(note, 7.2, false);
-    drawText(note, M_LEFT + Math.max(0, (CONTENT_W - noteW) / 2), y - 10, 7.2, false, TEXT_MUTED);
-    y -= 22;
+    drawText(note, M_LEFT + Math.max(0, (CONTENT_W - noteW) / 2), y - 16, 7.2, false, TEXT_MUTED);
+    y -= noteBlockH;
   }
 
   // Append standardized VetLife Footer on EVERY page
@@ -1214,29 +1332,29 @@ export function buildOrderPdfBuffer(
     // Teal rule above footer
     drawLine(M_LEFT, 88, W - M_RIGHT, 88, TEAL_STROKE, 1.1);
 
-    // 3-column contact strip: Endereco | Contato | Horarios
+    // 3-column contact strip: Endereço | Contato | Horários
     const col1X = M_LEFT;
     const col2X = M_LEFT + 186;
     const col3X = M_LEFT + 356;
 
-    drawText('ENDERECO', col1X, 76, 6.8, true, NAVY_FILL);
+    drawText('ENDEREÇO', col1X, 76, 6.8, true, NAVY_FILL);
     drawText('R. La Salles, 424 - Mocoquinha', col1X, 66.5, 6.4, false, TEXT_MUTED);
-    drawText('Sao Sebastiao do Paraiso - MG, 37950-000', col1X, 58, 6.4, false, TEXT_MUTED);
+    drawText('São Sebastião do Paraíso - MG, 37950-000', col1X, 58, 6.4, false, TEXT_MUTED);
 
     drawText('CONTATO', col2X, 76, 6.8, true, TEAL_FILL);
-    drawText('Recepcao / Tecnico: (35) 98458-1997', col2X, 66.5, 6.4, false, TEXT_MUTED);
+    drawText('Recepção / Técnico: (35) 98458-1997', col2X, 66.5, 6.4, false, TEXT_MUTED);
     drawText('Financeiro: (35) 98445-1372 | vetlifelab.com.br', col2X, 58, 6.4, false, TEXT_MUTED);
 
-    drawText('HORARIOS', col3X, 76, 6.8, true, NAVY_FILL);
-    drawText('Seg a Sex: 09:00 - 17:00 | Sab: 09:00 - 11:00', col3X, 66.5, 6.4, false, TEXT_MUTED);
-    drawText('Plantoes 24h | Consulta de laudos online 24h', col3X, 58, 6.4, false, TEXT_MUTED);
+    drawText('HORÁRIOS', col3X, 76, 6.8, true, NAVY_FILL);
+    drawText('Seg a Sex: 09:00 - 17:00 | Sáb: 09:00 - 11:00', col3X, 66.5, 6.4, false, TEXT_MUTED);
+    drawText('Plantões 24h | Consulta de laudos online 24h', col3X, 58, 6.4, false, TEXT_MUTED);
 
     // Subtle divider before disclaimer
     drawLine(M_LEFT, 49, W - M_RIGHT, 49, BORDER_STROKE, 0.5);
 
     // Legal disclaimer
     drawText(
-      'Este laudo possui carater tecnico-laboratorial e deve ser interpretado exclusivamente por Medico Veterinario. Documento validado eletronicamente.',
+      'Este laudo possui caráter técnico-laboratorial e deve ser interpretado exclusivamente por Médico Veterinário. Documento validado eletronicamente.',
       M_LEFT,
       38,
       6.1,
@@ -1244,9 +1362,9 @@ export function buildOrderPdfBuffer(
       TEXT_MUTED
     );
 
-    // Bottom line with protocol and Pagina X de Y
+    // Bottom line with protocol and Página X de Y
     drawText(
-      `VetLife Diagnosticos Veterinarios | Protocolo ${protocolCode}`,
+      `VetLife Diagnósticos Veterinários | Protocolo ${protocolCode}`,
       M_LEFT,
       23,
       6.8,
@@ -1254,7 +1372,7 @@ export function buildOrderPdfBuffer(
       NAVY_FILL
     );
     drawRightText(
-      `Pagina ${i + 1} de ${totalPages}`,
+      `Página ${i + 1} de ${totalPages}`,
       W - M_RIGHT,
       23,
       7.0,
@@ -1263,7 +1381,7 @@ export function buildOrderPdfBuffer(
     );
   }
 
-  // Assemble PDF 1.4 binary objects with Helvetica, Helvetica-Bold & embedded Image XObjects
+  // Assemble PDF 1.4 binary objects with Helvetica, Helvetica-Bold (WinAnsiEncoding) & embedded Image XObjects
   const objectBuffers: Buffer[] = [];
   const pageObjectIds: number[] = [];
   const contentObjectIds: number[] = [];
@@ -1286,11 +1404,11 @@ export function buildOrderPdfBuffer(
     'latin1'
   );
   objectBuffers[3] = Buffer.from(
-    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n',
     'latin1'
   );
   objectBuffers[4] = Buffer.from(
-    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n',
     'latin1'
   );
 
@@ -1484,23 +1602,33 @@ export function buildThermalLabelsPdfBuffer(labels: SampleLabel[]): Buffer {
   objects[2] = `2 0 obj\n<< /Type /Pages /Kids [${pageObjectIds
     .map((id) => `${id} 0 R`)
     .join(' ')}] /Count ${pageObjectIds.length} >>\nendobj\n`;
-  objects[3] = '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n';
-  objects[4] = '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n';
+  objects[3] =
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n';
+  objects[4] =
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n';
 
   for (let i = 0; i < safeLabels.length; i++) {
     const lbl = safeLabels[i];
     const pId = pageObjectIds[i];
     const cId = contentObjectIds[i];
 
-    const patientUpper = sanitizePdfText((lbl.patient_name || 'PACIENTE').toUpperCase()).slice(0, 11);
-    const tutorText = sanitizePdfText(`Tutor: ${lbl.tutor_name || '-'}`).slice(0, 32);
+    const patientUpper = encodePdfWinAnsiLiteral(
+      toPlainPdfText((lbl.patient_name || 'PACIENTE').toUpperCase()).slice(0, 11)
+    );
+    const tutorText = encodePdfWinAnsiLiteral(
+      toPlainPdfText(`Tutor: ${lbl.tutor_name || '-'}`).slice(0, 32)
+    );
     const dateTimeStr = sanitizePdfText(formatShortDateTime(lbl.created_at));
-    const speciesText = sanitizePdfText(lbl.species || '').slice(0, 9);
+    const speciesText = encodePdfWinAnsiLiteral(toPlainPdfText(lbl.species || '').slice(0, 9));
     const { material, tube } = inferMaterialAndTube(lbl);
-    const matTubeLines = wrapLine(`Material: ${material}  Tubo: ${tube}`, 36).slice(0, 2);
+    const matTubeLines = wrapLine(`Material: ${material}  Tubo: ${tube}`, 36)
+      .slice(0, 2)
+      .map((l) => encodePdfWinAnsiLiteral(l));
     const protocolText = sanitizePdfText(lbl.protocol_code || 'VET-2026');
-    const examCodeText = sanitizePdfText(lbl.exam_code || '000');
-    const examPipeLines = wrapLine(`${examCodeText} | ${lbl.exam_name || 'Exame'}`, 35).slice(0, 2);
+    const examCodeRaw = toPlainPdfText(lbl.exam_code || '000');
+    const examPipeLines = wrapLine(`${examCodeRaw} | ${lbl.exam_name || 'Exame'}`, 35)
+      .slice(0, 2)
+      .map((l) => encodePdfWinAnsiLiteral(l));
     const indexText = sanitizePdfText(`${lbl.label_index}/${lbl.total_labels_for_exam}`);
 
     const cmds: string[] = [];
@@ -1591,10 +1719,7 @@ export interface BillingReportPdfData {
 }
 
 function toAsciiPlain(input: string): string {
-  return String(input || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\x20-\x7E]/g, ' ');
+  return toPlainPdfText(input);
 }
 
 function wrapPlainLine(text: string, maxChars: number): string[] {
@@ -1883,8 +2008,10 @@ export function buildBillingReportPdfBuffer(data: BillingReportPdfData): Buffer 
   objects[2] = `2 0 obj\n<< /Type /Pages /Kids [${pageObjectIds
     .map((id) => `${id} 0 R`)
     .join(' ')}] /Count ${pageObjectIds.length} >>\nendobj\n`;
-  objects[3] = '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n';
-  objects[4] = '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >>\nendobj\n';
+  objects[3] =
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n';
+  objects[4] =
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>\nendobj\n';
 
   const totalPages = pageChunks.length;
   for (let i = 0; i < totalPages; i++) {
@@ -1896,13 +2023,13 @@ export function buildBillingReportPdfBuffer(data: BillingReportPdfData): Buffer 
     let y = 804;
     for (const line of chunk) {
       const fontRef = line.bold ? '/F2' : '/F1';
-      stream += `${fontRef} ${line.size} Tf\n1 0 0 1 36 ${y.toFixed(1)} Tm\n(${sanitizePdfText(
+      stream += `${fontRef} ${line.size} Tf\n1 0 0 1 36 ${y.toFixed(1)} Tm\n(${encodePdfWinAnsiLiteral(
         line.text
       )}) Tj\n`;
       y -= line.size + 4.5;
     }
-    const footerText = `VetLife Diagnosticos Veterinarios | Pagina ${i + 1} de ${totalPages}`;
-    stream += `/F1 7.5 Tf\n1 0 0 1 36 28 Tm\n(${sanitizePdfText(footerText)}) Tj\n`;
+    const footerText = `VetLife Diagnósticos Veterinários | Página ${i + 1} de ${totalPages}`;
+    stream += `/F1 7.5 Tf\n1 0 0 1 36 28 Tm\n(${encodePdfWinAnsiLiteral(footerText)}) Tj\n`;
     stream += 'ET\n';
 
     objects[pId] = `${pId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cId} 0 R >>\nendobj\n`;

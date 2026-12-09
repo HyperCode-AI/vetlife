@@ -213,7 +213,8 @@ CREATE TABLE IF NOT EXISTS public.orders (
     payment_status VARCHAR(30) NOT NULL DEFAULT 'nao_faturado' CHECK (payment_status IN ('nao_faturado', 'aguardando_pagamento', 'pago')),
     pdf_url TEXT DEFAULT NULL,
     notes TEXT DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMPTZ DEFAULT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_protocol_code ON public.orders(protocol_code);
@@ -223,6 +224,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_invoice_id ON public.orders(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_orders_payment_status ON public.orders(payment_status);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON public.orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON public.orders(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_active_created_at ON public.orders(created_at DESC) WHERE deleted_at IS NULL;
 
 -- =============================================================================
 -- 11. TABELA: exam_results (Resultados Dinâmicos, Anexos e PDF — HU-07, HU-08, HU-09)

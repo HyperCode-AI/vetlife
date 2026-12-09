@@ -778,6 +778,98 @@ export function buildHemogramaAlignedRows(params: {
 }
 
 /**
+ * Repara templates legados/persistidos onde o título "Identificação do Paciente"
+ * ficou vazio no topo (logo antes de "Resultados Analíticos") enquanto os parágrafos
+ * com Paciente/Tutor e Médico(a) Veterinário(a) Solicitante foram deslocados para baixo
+ * (ex.: após "Valores de Referência").
+ */
+export function normalizePatientIdentificationOrder(html: string): string {
+  const input = String(html || '');
+  if (!input) return input;
+
+  const headingMatch = input.match(
+    /(<h[1-6]\b[^>]*>[\s\S]*?Identifica[cç][aã]o\s+do\s+Paciente[\s\S]*?<\/h[1-6]>|<(div|p)\b[^>]*>\s*(?:<strong\b[^>]*>)?\s*Identifica[cç][aã]o\s+do\s+Paciente\s*(?:<\/strong>)?\s*<\/\2>)/i
+  );
+  if (!headingMatch || headingMatch.index === undefined) {
+    return input;
+  }
+
+  const headingEnd = headingMatch.index + headingMatch[0].length;
+  const afterHeading = input.slice(headingEnd);
+
+  // Localiza onde começa a seção de Resultados
+  const resultsMatch = afterHeading.match(
+    /(<h[1-6]\b[^>]*>[\s\S]*?Resultado(?:s|\(s\))?[\s\S]*?<\/h[1-6]>|<div\b[^>]*>[\s\S]{0,120}?RESULTADO\(S\)[\s\S]{0,40}?<\/div>|\{\{resultados\}\})/i
+  );
+  if (!resultsMatch || resultsMatch.index === undefined) {
+    return input;
+  }
+
+  const betweenHeadingAndResults = afterHeading.slice(0, resultsMatch.index);
+  const betweenPlain = decodeHtmlEntities(betweenHeadingAndResults.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Se já existem dados de paciente/tutor/solicitante logo abaixo do título, não mexer
+  if (
+    /\{\{paciente\}\}|paciente\s*:|animal\s*:|tutor\s*:/i.test(betweenHeadingAndResults) ||
+    /paciente\s*:|animal\s*:/i.test(betweenPlain)
+  ) {
+    return input;
+  }
+
+  // Procura blocos <p> ou <div> folha deslocados após a seção de Resultados
+  const tailStartOffset = headingEnd + resultsMatch.index;
+  const tail = input.slice(tailStartOffset);
+  const extractedBlocks: string[] = [];
+
+  const isMisplacedPatientOrVetBlock = (blockHtml: string): boolean => {
+    if (/<table\b|\{\{resultados\}\}|\{\{referencias\}\}|\{\{assinaturas\}\}/i.test(blockHtml)) {
+      return false;
+    }
+    const plain = decodeHtmlEntities(blockHtml.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!plain || plain.length > 420) return false;
+
+    const hasPatientTagOrLabel =
+      /\{\{paciente\}\}/i.test(blockHtml) ||
+      /(?:^|\b)paciente\s*:/i.test(plain);
+    const hasVetTagOrLabel =
+      /\{\{veterinario\}\}/i.test(blockHtml) ||
+      /m[eé]dico\(a\)\s+veterin[aá]rio\(a\)\s+solicitante\s*:|veterin[aá]rio\(a\)\s+solicitante\s*:|m\.?\s*v\.?\s+solicitante\s*:/i.test(
+        plain
+      );
+
+    return hasPatientTagOrLabel || hasVetTagOrLabel;
+  };
+
+  // Remove apenas blocos <p>...</p> ou <div>...</div> sem outros blocos aninhados que contenham dados do paciente/solicitante
+  const cleanedTail = tail.replace(
+    /<(p|div)\b[^>]*>(?:(?!<(?:p|div|table|section)\b)[\s\S])*?<\/\1>/gi,
+    (match) => {
+      if (isMisplacedPatientOrVetBlock(match)) {
+        extractedBlocks.push(match);
+        return '';
+      }
+      return match;
+    }
+  );
+
+  if (extractedBlocks.length === 0) {
+    return input;
+  }
+
+  return (
+    input.slice(0, headingEnd) +
+    '\n' +
+    extractedBlocks.join('\n') +
+    betweenHeadingAndResults +
+    cleanedTail
+  );
+}
+
+/**
  * SRP & OCP: Domain service responsible for HU-05
  * Renders dynamic report templates replacing tags like {{logo}}, {{paciente}}, {{protocolo}}, {{resultados}}, {{referencias}}, {{assinaturas}}.
  */
@@ -933,11 +1025,20 @@ export class ReportRendererService {
         ? `${signaturesHtml}\n${template.footer_html}`
         : template.footer_html;
 
-    let combined = `${template.header_html}\n${template.body_template}\n${footerTemplate}`;
+    const normalizedHeaderAndBody = normalizePatientIdentificationOrder(
+      `${template.header_html}\n${template.body_template}`
+    );
+
+    let headerBodyRendered = normalizedHeaderAndBody;
+    let footerRendered = footerTemplate;
     for (const [tag, val] of Object.entries(replacements)) {
-      combined = combined.split(tag).join(val);
+      headerBodyRendered = headerBodyRendered.split(tag).join(val);
+      footerRendered = footerRendered.split(tag).join(val);
     }
 
-    return sanitizeReportHtmlFragment(combined);
+    const cleanBody = sanitizeReportHtmlFragment(headerBodyRendered);
+    const cleanFooter = sanitizeReportHtmlFragment(footerRendered);
+
+    return `<div class="vetlife-report-page" style="display:flex;flex-direction:column;min-height:265mm;box-sizing:border-box;"><div class="vetlife-report-body" style="flex:1 0 auto;">${cleanBody}</div><div class="vetlife-report-footer" style="margin-top:auto;padding-top:16px;page-break-inside:avoid;break-inside:avoid;">${cleanFooter}</div></div>`;
   }
 }

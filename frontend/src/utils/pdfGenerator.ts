@@ -65,6 +65,10 @@ const REPORT_SCOPED_CSS = `
   .vetlife-report-root button {
     display: none !important;
   }
+  .vetlife-report-footer {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
 `;
 
 /**
@@ -416,6 +420,16 @@ export async function generateOrderPdfBlob(
 
     await waitForImagesLoaded(container);
 
+    const footerEl = container.querySelector('.vetlife-report-footer') as HTMLElement | null;
+    const containerRect = container.getBoundingClientRect();
+    let footerTopCssPx: number | null = null;
+    if (footerEl) {
+      const footerRect = footerEl.getBoundingClientRect();
+      if (footerRect.height > 4 && footerRect.top > containerRect.top) {
+        footerTopCssPx = Math.floor(footerRect.top - containerRect.top);
+      }
+    }
+
     const canvas = await html2canvas(container, {
       scale: 2,
       width: 794,
@@ -439,14 +453,53 @@ export async function generateOrderPdfBlob(
     const printableHeightMm = pageHeightMm - topMarginMm - bottomMarginMm;
 
     const pxPerMm = canvas.width / pageWidthMm;
+    const cssToCanvasScale = canvas.width / 794;
     const sliceHeightPx = Math.max(1, Math.floor(printableHeightMm * pxPerMm));
     const maxBreakLookbackPx = Math.floor(sliceHeightPx * 0.14);
 
+    const drawCanvasSlice = (srcY: number, srcH: number, destYMm: number) => {
+      const sliceCanvas = document.createElement('canvas');
+      sliceCanvas.width = canvas.width;
+      sliceCanvas.height = srcH;
+
+      const ctx = sliceCanvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
+        ctx.drawImage(
+          canvas,
+          0,
+          srcY,
+          canvas.width,
+          srcH,
+          0,
+          0,
+          canvas.width,
+          srcH
+        );
+      }
+
+      const sliceHeightMm = srcH / pxPerMm;
+      const sliceDataUrl = sliceCanvas.toDataURL('image/jpeg', 0.92);
+      pdf.addImage(sliceDataUrl, 'JPEG', 0, destYMm, pageWidthMm, sliceHeightMm, undefined, 'FAST');
+    };
+
+    const footerTopPx =
+      footerTopCssPx !== null
+        ? Math.min(canvas.height, Math.max(0, Math.round(footerTopCssPx * cssToCanvasScale)))
+        : null;
+    const footerHeightPx = footerTopPx !== null ? canvas.height - footerTopPx : 0;
+    const anchorFooterSeparately =
+      footerTopPx !== null && footerHeightPx > 0 && footerHeightPx <= sliceHeightPx;
+
+    const bodyEndPx = anchorFooterSeparately ? footerTopPx! : canvas.height;
+
     let yOffsetPx = 0;
     let pageIdx = 0;
+    let lastBodySlicePx = 0;
 
-    while (yOffsetPx < canvas.height) {
-      const remainingPx = canvas.height - yOffsetPx;
+    while (yOffsetPx < bodyEndPx) {
+      const remainingPx = bodyEndPx - yOffsetPx;
       let currentSlicePx = Math.min(sliceHeightPx, remainingPx);
       if (remainingPx > sliceHeightPx) {
         const cleanEndY = findCleanPageBreakY(
@@ -460,37 +513,33 @@ export async function generateOrderPdfBlob(
           currentSlicePx = adjustedSlicePx;
         }
       }
-      const sliceCanvas = document.createElement('canvas');
-      sliceCanvas.width = canvas.width;
-      sliceCanvas.height = currentSlicePx;
-
-      const ctx = sliceCanvas.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
-        ctx.drawImage(
-          canvas,
-          0,
-          yOffsetPx,
-          canvas.width,
-          currentSlicePx,
-          0,
-          0,
-          canvas.width,
-          currentSlicePx
-        );
-      }
 
       if (pageIdx > 0) {
         pdf.addPage();
       }
 
-      const sliceHeightMm = currentSlicePx / pxPerMm;
-      const sliceDataUrl = sliceCanvas.toDataURL('image/jpeg', 0.92);
-      pdf.addImage(sliceDataUrl, 'JPEG', 0, topMarginMm, pageWidthMm, sliceHeightMm, undefined, 'FAST');
-
+      drawCanvasSlice(yOffsetPx, currentSlicePx, topMarginMm);
+      lastBodySlicePx = currentSlicePx;
       yOffsetPx += currentSlicePx;
       pageIdx += 1;
+    }
+
+    if (anchorFooterSeparately) {
+      const minGapPx = Math.round(10 * cssToCanvasScale);
+      const footerHeightMm = footerHeightPx / pxPerMm;
+      const anchoredFooterYMm = Math.max(
+        topMarginMm,
+        topMarginMm + printableHeightMm - footerHeightMm
+      );
+
+      if (pageIdx === 0) {
+        drawCanvasSlice(footerTopPx!, footerHeightPx, anchoredFooterYMm);
+      } else if (lastBodySlicePx + minGapPx + footerHeightPx <= sliceHeightPx) {
+        drawCanvasSlice(footerTopPx!, footerHeightPx, anchoredFooterYMm);
+      } else {
+        pdf.addPage();
+        drawCanvasSlice(footerTopPx!, footerHeightPx, anchoredFooterYMm);
+      }
     }
 
     const totalPages = pdf.getNumberOfPages();
@@ -590,8 +639,11 @@ export function printFormattedReportWindow(
           .a4-shell {
             position: relative;
             max-width: 794px;
+            min-height: 277mm;
             margin: 0 auto;
             background: #ffffff;
+            display: flex;
+            flex-direction: column;
           }
           .watermark {
             position: fixed;
@@ -611,6 +663,23 @@ export function printFormattedReportWindow(
           .report-content {
             position: relative;
             z-index: 1;
+            flex: 1 0 auto;
+            display: flex;
+            flex-direction: column;
+          }
+          .report-content > .vetlife-report-root {
+            flex: 1 0 auto;
+            display: flex;
+            flex-direction: column;
+          }
+          .vetlife-report-body {
+            flex: 1 0 auto;
+          }
+          .vetlife-report-footer {
+            margin-top: auto !important;
+            padding-top: 12px;
+            break-inside: avoid !important;
+            page-break-inside: avoid !important;
           }
           ${REPORT_SCOPED_CSS}
           @media print {
@@ -628,6 +697,14 @@ export function printFormattedReportWindow(
         </div>
         <script>
           window.addEventListener('load', () => {
+            try {
+              const shell = document.querySelector('.a4-shell');
+              if (shell) {
+                const pageH = 1046;
+                const pages = Math.max(1, Math.ceil(shell.scrollHeight / pageH));
+                shell.style.minHeight = (pages * pageH) + 'px';
+              }
+            } catch (e) {}
             setTimeout(() => { window.print(); }, 350);
           });
         </script>

@@ -454,6 +454,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [launchPage, setLaunchPage] = useState(1);
   const [expandedLaunchOrderIds, setExpandedLaunchOrderIds] = useState<string[]>([]);
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
+  const [orderToDelete, setOrderToDelete] = useState<Order | null>(null);
+  const [deletingOrder, setDeletingOrder] = useState(false);
   const [routinePatientMode, setRoutinePatientMode] = useState<'existing' | 'new'>('existing');
   const [routineSelectedPatientId, setRoutineSelectedPatientId] = useState<string>('');
   const [orderSearchCode, setOrderSearchCode] = useState('');
@@ -1151,6 +1153,29 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     );
   };
 
+  const handleConfirmDeleteOrder = async () => {
+    if (!orderToDelete || deletingOrder) return;
+    setDeletingOrder(true);
+    try {
+      const target = orderToDelete;
+      await api.deleteOrder(target.id);
+      if (editingOrderId === target.id) {
+        setEditingOrderId(null);
+      }
+      if (selectedOrderId === target.id) {
+        setSelectedOrderId('');
+        setSelectedResultId('');
+      }
+      setOrderToDelete(null);
+      await loadAllData();
+      showToast(`Atendimento ${target.protocol_code} excluído com sucesso.`);
+    } catch (err: any) {
+      showToast(err?.message || 'Não foi possível excluir o atendimento.');
+    } finally {
+      setDeletingOrder(false);
+    }
+  };
+
   const renderOrderQuickActions = (ord: Order, compact = false) => {
     const pad = compact ? 'px-2.5 py-1 text-[11px]' : 'px-2.5 py-1.5 text-[11px]';
     const iconSize = 'w-3 h-3';
@@ -1178,6 +1203,17 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       >
         <Pencil className={iconSize} />
         Editar
+      </button>
+    );
+
+    const deleteOrderBtn = (
+      <button
+        type="button"
+        onClick={() => setOrderToDelete(ord)}
+        title="Excluir atendimento"
+        className="p-1.5 rounded-full text-slate-500 hover:text-red-600 hover:bg-red-50 transition inline-flex items-center justify-center cursor-pointer"
+      >
+        <Trash2 className="w-3.5 h-3.5" />
       </button>
     );
 
@@ -1212,6 +1248,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
             E-mail
           </button>
           {editOrderBtn}
+          {deleteOrderBtn}
         </div>
       );
     }
@@ -1220,6 +1257,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap whitespace-nowrap">
         {labelsBtn}
         {editOrderBtn}
+        {deleteOrderBtn}
       </div>
     );
   };
@@ -7580,6 +7618,77 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           </div>
             </>
           )}
+        </div>
+      )}
+
+      {orderToDelete && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deletingOrder) setOrderToDelete(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-[24px] max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-red-100 text-red-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-[17px] font-semibold text-[#1d1d1f]">
+                  Excluir atendimento?
+                </h3>
+                <p className="text-[13px] text-[#5b6675]">
+                  O atendimento será removido das listas, laudos e portais, permanecendo arquivado
+                  no banco de dados para auditoria e eventual recuperação.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[#f5f5f7] p-3.5 text-[12px] space-y-1.5 text-[#1d1d1f]">
+              <div className="flex justify-between gap-2">
+                <span className="text-[#707070]">Protocolo:</span>
+                <span className="font-mono font-semibold">{orderToDelete.protocol_code}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#707070]">Paciente:</span>
+                <span className="font-semibold">
+                  {orderToDelete.patient?.name || '—'}
+                  {orderToDelete.patient?.species ? ` (${orderToDelete.patient.species})` : ''}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#707070]">Tutor:</span>
+                <span>{orderToDelete.patient?.tutor_name || '—'}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#707070]">Exames vinculados:</span>
+                <span className="font-semibold">{orderToDelete.results?.length || 0}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={deletingOrder}
+                onClick={() => setOrderToDelete(null)}
+                className="px-4 py-2 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] text-[13px] font-semibold transition cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingOrder}
+                onClick={() => void handleConfirmDeleteOrder()}
+                className="px-4 py-2 rounded-[980px] bg-red-600 hover:bg-red-700 text-white text-[13px] font-semibold transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deletingOrder ? 'Excluindo...' : 'Confirmar Exclusão'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

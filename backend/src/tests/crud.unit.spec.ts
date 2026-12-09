@@ -11,6 +11,7 @@ import { ReferenceResolverService } from '../domain/services/ReferenceResolverSe
 import {
   ReportRendererService,
   buildSignaturesBlockHtml,
+  normalizePatientIdentificationOrder,
   resolveSideBySideReference,
 } from '../domain/services/ReportRendererService';
 import { HybridVetLifeRepository } from '../infrastructure/repositories/HybridVetLifeRepository';
@@ -18,6 +19,7 @@ import {
   buildOrderPdfBuffer,
   buildThermalLabelsPdfBuffer,
   decodeImageDataUrlForPdf,
+  encodePdfWinAnsiLiteral,
 } from '../utils/pdfStorage';
 
 /**
@@ -1206,7 +1208,13 @@ async function runCrudUnitTests(): Promise<void> {
     );
     const hemoPdfStr = hemoPdfBuf.toString('latin1');
     assert.ok(hemoPdfStr.startsWith('%PDF-1.4'), 'PDF deve iniciar com %PDF-1.4');
-    assert.ok(hemoPdfStr.includes('ERITROGRAMA') && hemoPdfStr.includes('PLAQUETAS') && hemoPdfStr.includes('LEUCOGRAMA') && hemoPdfStr.includes('PROTEINA PLASMATICA'), 'PDF do Hemograma deve conter seções alinhadas');
+    assert.ok(
+      hemoPdfStr.includes('ERITROGRAMA') &&
+        hemoPdfStr.includes('PLAQUETAS') &&
+        hemoPdfStr.includes('LEUCOGRAMA') &&
+        hemoPdfStr.includes(encodePdfWinAnsiLiteral('PROTEÍNA PLASMÁTICA')),
+      'PDF do Hemograma deve conter seções alinhadas com acentuação WinAnsi'
+    );
     assert.ok(hemoPdfStr.includes('/Type /XObject /Subtype /Image'), 'PDF deve embutir imagens de assinatura como Image XObject');
     assert.ok(hemoPdfStr.includes('/Im1') && hemoPdfStr.includes('/Im2'), 'PDF deve registrar XObjects /Im1 e /Im2 para Kerollyn e Rogério');
     assert.ok(!hemoPdfStr.includes('/Im3'), 'Assinatura inativa não deve ser embutida no PDF');
@@ -1214,10 +1222,273 @@ async function runCrudUnitTests(): Promise<void> {
     assert.ok(!hemoPdfStr.includes('(Kerollyn) Tj'), 'Quando imagem da assinatura é embutida, não deve duplicar nome em texto');
     assert.ok(!hemoPdfStr.includes('(Rogerio) Tj'), 'Quando imagem da assinatura é embutida, não deve duplicar nome em texto');
 
-    console.log('✅ [14/14] Unit Test: Referências individuais sem vazamento, Hemograma alinhado e Assinaturas PNG/JPEG no PDF');
+    console.log('✅ [14/15] Unit Test: Referências individuais sem vazamento, Hemograma alinhado e Assinaturas PNG/JPEG no PDF');
   }
 
-  console.log('\n🎉 TODOS OS 14 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 15. UNIT TEST: ASSINATURA NO RODAPÉ DA ÚLTIMA PÁGINA & IDENTIFICAÇÃO DO PACIENTE NO TOPO
+  // =========================================================================
+  {
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+    const samplePng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    // 15a. Assinatura ancorada no rodapé da última página no PDF nativo (não no meio da folha)
+    const shortRes = {
+      ...baseOrder.results![0],
+      dynamic_content: { creatinina: '1,1' },
+      rich_report_html: null,
+    };
+    const sigPdfBuf = buildOrderPdfBuffer(
+      { ...baseOrder, results: [shortRes] },
+      shortRes.id,
+      [
+        {
+          id: 'sig-k',
+          name: 'Kerollyn',
+          image_data_url: samplePng,
+          is_active: true,
+          display_order: 0,
+          created_at: new Date().toISOString(),
+        },
+        {
+          id: 'sig-r',
+          name: 'Rogério',
+          image_data_url: samplePng,
+          is_active: true,
+          display_order: 1,
+          created_at: new Date().toISOString(),
+        },
+      ]
+    );
+    const sigPdfStr = sigPdfBuf.toString('latin1');
+    const im1Match = sigPdfStr.match(/q\s+[\d.]+\s+0\s+0\s+([\d.]+)\s+[\d.]+\s+([\d.]+)\s+cm\s+\/Im1\s+Do\s+Q/);
+    assert.ok(im1Match, 'PDF deve desenhar /Im1 com matriz cm');
+    const im1DrawY = Number(im1Match![2]);
+    assert.ok(
+      im1DrawY >= 104 && im1DrawY <= 130,
+      `Assinatura deve ficar ancorada na base da página (esperado 104..130 pt, obtido ${im1DrawY} pt)`
+    );
+
+    // 15b. HTML renderizado pelo backend envolve footer+assinaturas em flex column com margin-top:auto
+    const renderedAnchoredHtml = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: shortRes.exam!,
+      result: shortRes,
+      signatures: [
+        {
+          id: 'sig-k',
+          name: 'Kerollyn',
+          image_data_url: samplePng,
+          is_active: true,
+          display_order: 0,
+          created_at: new Date().toISOString(),
+        },
+      ],
+    });
+    assert.ok(renderedAnchoredHtml.includes('vetlife-report-page'), 'HTML deve conter container .vetlife-report-page');
+    assert.ok(renderedAnchoredHtml.includes('vetlife-report-footer'), 'HTML deve conter container .vetlife-report-footer');
+    assert.ok(renderedAnchoredHtml.includes('margin-top:auto'), 'Footer+assinaturas deve usar margin-top:auto para ancorar na base');
+
+    // 15c. Template legado com "Identificação do Paciente" vazio no topo e dados deslocados para baixo (caso VET-2026-0023)
+    const brokenLegacyBody =
+      '<section><h3>Identificação do Paciente</h3><hr/>' +
+      '<h3>Resultados Analíticos</h3><div>{{resultados}}</div>' +
+      '<h3>Valores de Referência</h3><div>{{referencias}}</div>' +
+      '<p><strong>Paciente:</strong> {{paciente}} ({{especie}} - {{raca}} - {{sexo}} - {{idade}}) | <strong>Tutor:</strong> {{tutor}}</p>' +
+      '<p><strong>Médico(a) Veterinário(a) Solicitante:</strong> {{veterinario}} ({{crmv}})</p></section>';
+
+    const repairedBody = normalizePatientIdentificationOrder(brokenLegacyBody);
+    const idxIdent = repairedBody.indexOf('Identificação do Paciente');
+    const idxPacTag = repairedBody.indexOf('{{paciente}}');
+    const idxVetTag = repairedBody.indexOf('{{veterinario}}');
+    const idxResHeading = repairedBody.indexOf('Resultados Analíticos');
+    assert.ok(
+      idxIdent >= 0 && idxPacTag > idxIdent && idxVetTag > idxIdent && idxPacTag < idxResHeading && idxVetTag < idxResHeading,
+      'Dados de Paciente e Veterinário Solicitante devem ser reposicionados logo abaixo de Identificação do Paciente e antes de Resultados Analíticos'
+    );
+
+    const renderedFromBrokenTpl = renderer.renderExamResultHtml({
+      template: {
+        ...defaultTpl,
+        header_html: '<div><h1>VETLIFE LABORATÓRIO VETERINÁRIO</h1><div>Protocolo: {{protocolo}}</div></div>',
+        body_template: brokenLegacyBody,
+      },
+      order: baseOrder,
+      patient: { ...baseOrder.patient!, name: 'Penélope', tutor_name: 'Stefani' },
+      vet: { ...baseOrder.vet!, name: 'Dr. Luiz Antônio da Costa de Campos', crmv: 'CRMV-MG 11691' },
+      exam: shortRes.exam!,
+      result: shortRes,
+    });
+    const rIdxIdent = renderedFromBrokenTpl.indexOf('Identificação do Paciente');
+    const rIdxPenelope = renderedFromBrokenTpl.indexOf('Penélope');
+    const rIdxLuiz = renderedFromBrokenTpl.indexOf('Dr. Luiz Antônio da Costa de Campos');
+    const rIdxResults = renderedFromBrokenTpl.indexOf('Resultados Analíticos');
+    assert.ok(
+      rIdxIdent >= 0 && rIdxPenelope > rIdxIdent && rIdxPenelope < rIdxResults && rIdxLuiz > rIdxIdent && rIdxLuiz < rIdxResults,
+      'Laudo renderizado a partir de template legado deve exibir Penélope e Dr. Luiz Antônio no topo sob Identificação do Paciente'
+    );
+
+    // 15d. Template já ordenado não é alterado (no-op)
+    const alreadyOrderedBody =
+      '<section><h3>Identificação do Paciente</h3>' +
+      '<p><strong>Paciente:</strong> {{paciente}} | <strong>Tutor:</strong> {{tutor}}</p>' +
+      '<hr/><h3>Resultados Analíticos</h3><div>{{resultados}}</div></section>';
+    assert.strictEqual(
+      normalizePatientIdentificationOrder(alreadyOrderedBody),
+      alreadyOrderedBody,
+      'Template já ordenado não deve ser modificado'
+    );
+
+    console.log('✅ [15/16] Unit Test: Assinatura ancorada no rodapé da última página & Identificação do Paciente no topo');
+  }
+
+  // =========================================================================
+  // 16. UNIT TEST: ACENTUAÇÃO PORTUGUESA (WinAnsiEncoding / CP1252) & XREF NO PDF
+  // =========================================================================
+  {
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+
+    // Verifica escapes octais CP1252 individuais
+    assert.strictEqual(encodePdfWinAnsiLiteral('Fumaça'), 'Fuma\\347a');
+    assert.strictEqual(encodePdfWinAnsiLiteral('Espaço Pet'), 'Espa\\347o Pet');
+    assert.strictEqual(encodePdfWinAnsiLiteral('Lesão'), 'Les\\343o');
+    assert.strictEqual(encodePdfWinAnsiLiteral('Ácaros'), '\\301caros');
+    assert.strictEqual(encodePdfWinAnsiLiteral('células inflamatórias'), 'c\\351lulas inflamat\\363rias');
+    assert.strictEqual(encodePdfWinAnsiLiteral('Observações'), 'Observa\\347\\365es');
+    assert.strictEqual(encodePdfWinAnsiLiteral('Método'), 'M\\351todo');
+    assert.strictEqual(encodePdfWinAnsiLiteral('Referência'), 'Refer\\352ncia');
+    assert.strictEqual(encodePdfWinAnsiLiteral('100 /mm³ • 5 µL – —'), '100 /mm\\263 \\225 5 \\265L \\226 \\227');
+
+    const raspadoExam = (await examUC.listExams()).find((e) => e.code === '142') || baseOrder.results![0].exam!;
+    const raspadoResult = {
+      ...baseOrder.results![0],
+      id: 'res-vet-0027',
+      exam: { ...raspadoExam, name: 'Raspado de Pele - Pesquisa de Ácaros e Fungos' },
+      dynamic_content: {},
+      rich_report_html:
+        '<p><strong>Local da Lesão:</strong> Região dorsal</p>' +
+        '<p><strong>Pesquisa de Ácaros:</strong> Negativo</p>' +
+        '<p>Presença de hifas fúngicas. Também observadas células inflamatórias e eritrócitos.</p>' +
+        '<p><strong>Observações:</strong> Recomenda-se realização de cultura fúngica para elucidação diagnóstica.</p>' +
+        '<p><strong>Método:</strong> Microscopia óptica com clarificação em KOH 10%.</p>',
+      reference_snapshot: 'Valores de referência padrão segundo literatura médico-veterinária vigente.',
+    };
+
+    const pdfBuf = buildOrderPdfBuffer(
+      {
+        ...baseOrder,
+        protocol_code: 'VET-2026-0027',
+        patient: {
+          ...baseOrder.patient!,
+          name: 'Fumaça',
+          species: 'Felino',
+          breed: 'Siamês',
+          gender: 'F',
+        },
+        vet: {
+          ...baseOrder.vet!,
+          clinic_name: 'Espaço Pet',
+        },
+        results: [raspadoResult],
+      },
+      raspadoResult.id
+    );
+
+    const pdfStr = pdfBuf.toString('latin1');
+    assert.ok(pdfStr.startsWith('%PDF-1.4'), 'PDF deve iniciar com %PDF-1.4');
+    assert.ok(
+      pdfStr.includes('/BaseFont /Helvetica /Encoding /WinAnsiEncoding'),
+      'Fonte Helvetica deve declarar /Encoding /WinAnsiEncoding'
+    );
+    assert.ok(
+      pdfStr.includes('/BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding'),
+      'Fonte Helvetica-Bold deve declarar /Encoding /WinAnsiEncoding'
+    );
+
+    // Verifica preservação de acentos nos dados do paciente e resultado
+    for (const expectedTerm of [
+      'Fumaça',
+      'Espaço Pet',
+      'Fêmea',
+      'Lesão',
+      'Ácaros',
+      'Presença',
+      'hifas fúngicas',
+      'Também',
+      'células inflamatórias',
+      'eritrócitos',
+      'Observações',
+      'realização',
+      'elucidação diagnóstica',
+      'Método',
+      'Microscopia óptica',
+      'clarificação',
+      'padrão',
+      'médico-veterinária',
+    ]) {
+      const encoded = encodePdfWinAnsiLiteral(expectedTerm);
+      assert.ok(
+        pdfStr.includes(encoded),
+        `PDF deve preservar acentuação WinAnsi de '${expectedTerm}' (esperado '${encoded}')`
+      );
+    }
+
+    // Verifica preservação de acentos nos rótulos fixos do layout
+    for (const fixedLabel of [
+      'DIAGNÓSTICOS VETERINÁRIOS',
+      'Laboratório Clínico Veterinário',
+      'ESPÉCIE / RAÇA',
+      'VETERINÁRIO',
+      'CLÍNICA / DATA',
+      'RESULTADO(S) ANALÍTICO(S) - LAUDO INDIVIDUAL',
+      'Valores de Referência',
+      'ENDEREÇO',
+      'HORÁRIOS',
+      'Página 1 de 1',
+    ]) {
+      const encoded = encodePdfWinAnsiLiteral(fixedLabel);
+      assert.ok(
+        pdfStr.includes(encoded),
+        `PDF deve preservar acentuação no rótulo fixo '${fixedLabel}' (esperado '${encoded}')`
+      );
+    }
+
+    // Verifica integridade da tabela xref (cada offset aponta exatamente para "<id> 0 obj")
+    const startXrefMatch = pdfStr.match(/startxref\n(\d+)\n%%EOF/);
+    assert.ok(startXrefMatch, 'PDF deve conter startxref válido');
+    const xrefOffset = Number(startXrefMatch![1]);
+    assert.strictEqual(
+      pdfBuf.subarray(xrefOffset, xrefOffset + 4).toString('latin1'),
+      'xref',
+      'startxref deve apontar exatamente para a palavra-chave xref'
+    );
+    const xrefSection = pdfStr.slice(xrefOffset);
+    const entryLines = xrefSection
+      .split('\n')
+      .filter((l) => /^\d{10} 00000 n /.test(l));
+    assert.ok(entryLines.length >= 6, 'xref deve listar todos os objetos do PDF');
+    entryLines.forEach((line, idx) => {
+      const objId = idx + 1;
+      const offset = Number(line.slice(0, 10));
+      const slice = pdfBuf.subarray(offset, offset + 12).toString('latin1');
+      assert.ok(
+        slice.startsWith(`${objId} 0 obj`),
+        `xref offset ${offset} para objeto ${objId} deve apontar para '${objId} 0 obj' (obtido '${slice}')`
+      );
+    });
+
+    console.log('✅ [16/16] Unit Test: Acentuação portuguesa (WinAnsiEncoding/CP1252) & integridade xref no PDF');
+  }
+
+  console.log('\n🎉 TODOS OS 16 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

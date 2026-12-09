@@ -1240,6 +1240,109 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
   </div>`;
 }
 
+function balanceUnclosedTableTags(html: string): string {
+  if (!html) return '';
+  const openCount = (tag: string) =>
+    (html.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) || []).length;
+  const closeCount = (tag: string) =>
+    (html.match(new RegExp(`<\\/${tag}\\s*>`, 'gi')) || []).length;
+
+  let out = html;
+  const order = ['td', 'th', 'tr', 'tbody', 'thead', 'tfoot', 'table'];
+  for (const tag of order) {
+    const missing = openCount(tag) - closeCount(tag);
+    if (missing > 0) {
+      out += `</${tag}>`.repeat(missing);
+    }
+  }
+  return out;
+}
+
+/**
+ * Repairs legacy/edited report templates where the "Identificação do Paciente" heading
+ * appears empty at the top while the patient/vet identification blocks ("Paciente: ...",
+ * "Médico(a) Veterinário(a) Solicitante: ...") were displaced below "Resultados" / "Valores de Referência".
+ */
+export function normalizePatientIdentificationOrder(templateHtml: string): string {
+  if (!templateHtml) return '';
+
+  const headingRx =
+    /<(h[1-6]|div|p)\b[^>]*>(?:(?!<(?:h[1-6]|div|p)\b)[\s\S])*?Identifica(?:ç|c)(?:ã|a)o\s+do\s+Paciente[\s\S]*?<\/\1>/i;
+  const headingMatch = headingRx.exec(templateHtml);
+  if (!headingMatch || headingMatch.index === undefined) {
+    return templateHtml;
+  }
+
+  const headingEnd = headingMatch.index + headingMatch[0].length;
+  const afterHeading = templateHtml.slice(headingEnd);
+
+  const resultsRx =
+    /<(h[1-6]|div|p)\b[^>]*>(?:(?!<(?:h[1-6]|div|p)\b)[\s\S])*?Resultados?(?:\s+Anal[ií]ticos|\(S\))?[\s\S]*?<\/\1>|\{\{resultados\}\}/i;
+  const resultsMatch = resultsRx.exec(afterHeading);
+  if (!resultsMatch || resultsMatch.index === undefined) {
+    return templateHtml;
+  }
+
+  const between = afterHeading.slice(0, resultsMatch.index);
+  const hasPatientBetween =
+    /\{\{paciente\}\}/i.test(between) ||
+    /\bPaciente\s*:/i.test(between) ||
+    /\bAnimal\s*:/i.test(between);
+  if (hasPatientBetween) {
+    return templateHtml;
+  }
+
+  const resultsStartInFull = headingEnd + resultsMatch.index;
+  let tail = templateHtml.slice(resultsStartInFull);
+  const extractedBlocks: string[] = [];
+
+  const isDisplacedPatientOrVetBlock = (blockHtml: string): boolean => {
+    if (
+      /\{\{(?:resultados|referencias|observacoes|assinaturas)\}\}/i.test(blockHtml) ||
+      /vetlife-(?:signatures|report-body|report-footer|report-header)/i.test(blockHtml)
+    ) {
+      return false;
+    }
+    const text = decodeHtmlEntities(blockHtml.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    const hasPatientTagOrLabel =
+      /\{\{paciente\}\}/i.test(blockHtml) ||
+      /\bPaciente\s*:/i.test(text);
+    const hasVetTagOrLabel =
+      /\{\{veterinario\}\}/i.test(blockHtml) ||
+      /M[eé]dico(?:\(a\))?\s+Veterin[aá]rio(?:\(a\))?\s+Solicitante\s*:/i.test(text) ||
+      /\bM\.?\s*V\.?\s+Solicitante\s*:/i.test(text);
+    return hasPatientTagOrLabel || hasVetTagOrLabel;
+  };
+
+  // Extract displaced <p> blocks first, then leaf <div> or <table> blocks if any remain
+  const extractWithRegex = (rx: RegExp) => {
+    tail = tail.replace(rx, (fullMatch) => {
+      if (isDisplacedPatientOrVetBlock(fullMatch)) {
+        extractedBlocks.push(fullMatch);
+        return '';
+      }
+      return fullMatch;
+    });
+  };
+
+  extractWithRegex(/<p\b[^>]*>[\s\S]*?<\/p>/gi);
+  extractWithRegex(/<div\b[^>]*>(?:(?!<div\b)[\s\S])*?<\/div>/gi);
+  extractWithRegex(/<table\b[^>]*>(?:(?!<table\b)[\s\S])*?<\/table>/gi);
+
+  if (extractedBlocks.length === 0) {
+    return templateHtml;
+  }
+
+  return (
+    templateHtml.slice(0, headingEnd) +
+    extractedBlocks.join('') +
+    templateHtml.slice(headingEnd, resultsStartInFull) +
+    tail
+  );
+}
+
 export function renderReportHtmlWithDynamicTags(
   template: ReportTemplate,
   order: Order,
@@ -1344,9 +1447,15 @@ export function renderReportHtmlWithDynamicTags(
   const firstExamSection =
     order.results?.[0]?.section || order.results?.[0]?.exam?.section || 'Geral';
   const logoHtml = `<img src="/images/vetlife-logo.jpg" alt="VetLife" style="height:46px;width:auto;object-fit:contain;border-radius:8px;vertical-align:middle;" />`;
-  const sanitizedHeaderRaw = sanitizeReportHtmlFragment(template.header_html || '');
-  const sanitizedBodyRaw = sanitizeReportHtmlFragment(template.body_template || '');
-  let sanitizedFooterRaw = sanitizeReportHtmlFragment(template.footer_html || '');
+  const sanitizedHeaderRaw = balanceUnclosedTableTags(
+    sanitizeReportHtmlFragment(template.header_html || '')
+  );
+  const sanitizedBodyRaw = balanceUnclosedTableTags(
+    sanitizeReportHtmlFragment(template.body_template || '')
+  );
+  let sanitizedFooterRaw = balanceUnclosedTableTags(
+    sanitizeReportHtmlFragment(template.footer_html || '')
+  );
   const hasLogoInHeader =
     sanitizedHeaderRaw.includes('{{logo}}') || sanitizedHeaderRaw.includes('<img');
   const cleanHeaderHtml = hasLogoInHeader
@@ -1388,11 +1497,14 @@ export function renderReportHtmlWithDynamicTags(
     '{{assinaturas}}': signaturesHtml,
   };
 
-  let html = `<div class="vetlife-report-root" style="font-family:Arial,Helvetica,sans-serif;color:#0f172a;line-height:1.45;">
-    <div>${cleanHeaderHtml}</div>
-    <div style="margin:12px 0;">${sanitizedBodyRaw}</div>
-    <div>${sanitizedFooterRaw}</div>
+  let html = `<div class="vetlife-report-root" style="font-family:Arial,Helvetica,sans-serif;color:#0f172a;line-height:1.45;display:flex;flex-direction:column;">
+    <div class="vetlife-report-header">${cleanHeaderHtml}</div>
+    <div class="vetlife-report-body" style="margin:12px 0;flex:1 0 auto;">${sanitizedBodyRaw}</div>
+    <div class="vetlife-report-footer" style="margin-top:auto;padding-top:12px;break-inside:avoid;page-break-inside:avoid;">${sanitizedFooterRaw}</div>
   </div>`;
+
+  // Repair displaced patient/vet identification blocks before substituting {{resultados}}/{{referencias}}
+  html = normalizePatientIdentificationOrder(html);
 
   Object.entries(replacements).forEach(([tag, value]) => {
     html = html.split(tag).join(value);
@@ -2397,6 +2509,12 @@ export const api = {
         order_date: payload.order_date,
         notes: payload.notes,
       }),
+    });
+  },
+
+  async deleteOrder(orderId: string): Promise<void> {
+    await request<{ deleted: boolean; id: string }>(`/orders/${orderId}`, {
+      method: 'DELETE',
     });
   },
 

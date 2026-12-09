@@ -239,6 +239,7 @@ export interface Order {
   pdf_url?: string | null;
   notes: string;
   created_at: string;
+  deleted_at?: string | null;
   patient?: Patient;
   vet?: Vet;
   results?: ExamResult[];

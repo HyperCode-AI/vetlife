@@ -20,7 +20,10 @@ import {
 import { ConflictError, NotFoundError } from '../../domain/errors/AppError';
 import { IVetLifeRepository } from '../../domain/repositories/IVetLifeRepository';
 import { ReferenceResolverService } from '../../domain/services/ReferenceResolverService';
-import { ReportRendererService } from '../../domain/services/ReportRendererService';
+import {
+  ReportRendererService,
+  normalizePatientIdentificationOrder,
+} from '../../domain/services/ReportRendererService';
 import { createInitialSeedState, SeedDatabaseState } from '../database/seedData';
 import { getSupabaseClient } from '../database/supabaseClient';
 
@@ -1186,6 +1189,16 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     this.state.examReferences.splice(idx, 1);
   }
 
+  private normalizeLoadedTemplate(tpl: ReportTemplate): ReportTemplate {
+    if (!tpl || typeof tpl.body_template !== 'string') return tpl;
+    const normalizedBody = normalizePatientIdentificationOrder(tpl.body_template);
+    if (normalizedBody === tpl.body_template) return tpl;
+    return {
+      ...tpl,
+      body_template: normalizedBody,
+    };
+  }
+
   public async listReportTemplates(): Promise<ReportTemplate[]> {
     const sb = getSupabaseClient();
     if (sb) {
@@ -1193,18 +1206,21 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         .from('report_templates')
         .select('*')
         .order('created_at', { ascending: true });
-      if (data && data.length > 0) return data as ReportTemplate[];
+      if (data && data.length > 0) {
+        return (data as ReportTemplate[]).map((t) => this.normalizeLoadedTemplate(t));
+      }
     }
-    return [...this.state.reportTemplates];
+    return this.state.reportTemplates.map((t) => this.normalizeLoadedTemplate(t));
   }
 
   public async findReportTemplateById(id: string): Promise<ReportTemplate | null> {
     const sb = getSupabaseClient();
     if (sb) {
       const { data } = await sb.from('report_templates').select('*').eq('id', id).maybeSingle();
-      if (data) return data as ReportTemplate;
+      if (data) return this.normalizeLoadedTemplate(data as ReportTemplate);
     }
-    return this.state.reportTemplates.find((t) => t.id === id) || null;
+    const found = this.state.reportTemplates.find((t) => t.id === id) || null;
+    return found ? this.normalizeLoadedTemplate(found) : null;
   }
 
   public async getDefaultReportTemplate(): Promise<ReportTemplate> {
@@ -1716,7 +1732,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     if (sb) {
       const [{ data: rawOrders }, { data: rawResults }, { data: rawPatients }, { data: rawVets }, exams, allRefs, templates, priceTables, activeSignatures] =
         await Promise.all([
-          sb.from('orders').select('*').order('created_at', { ascending: false }),
+          sb.from('orders').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
           sb.from('exam_results').select('*'),
           sb.from('patients').select('*'),
           sb.from('vets').select('*'),
@@ -1798,7 +1814,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         };
       });
     } else {
-      orders = this.state.orders.map((o) => this.enrichOrder(o));
+      orders = this.state.orders
+        .filter((o) => !o.deleted_at)
+        .map((o) => this.enrichOrder(o));
     }
 
     if (filters?.status) {
@@ -1830,7 +1848,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       const all = await this.listOrders();
       return all.find((o) => o.id === id || o.protocol_code === id) || null;
     }
-    const order = this.state.orders.find((o) => o.id === id || o.protocol_code === id);
+    const order = this.state.orders.find(
+      (o) => !o.deleted_at && (o.id === id || o.protocol_code === id)
+    );
     return order ? this.enrichOrder(order) : null;
   }
 
@@ -1842,7 +1862,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       return all.find((o) => o.protocol_code.trim().toUpperCase() === normalized) || null;
     }
     const order = this.state.orders.find(
-      (o) => o.protocol_code.trim().toUpperCase() === normalized
+      (o) => !o.deleted_at && o.protocol_code.trim().toUpperCase() === normalized
     );
     return order ? this.enrichOrder(order) : null;
   }
@@ -1931,7 +1951,12 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   ): Promise<Order> {
     const sb = getSupabaseClient();
     if (sb) {
-      const { data: existing } = await sb.from('orders').select('id').eq('id', orderId).maybeSingle();
+      const { data: existing } = await sb
+        .from('orders')
+        .select('id')
+        .eq('id', orderId)
+        .is('deleted_at', null)
+        .maybeSingle();
       if (!existing) {
         throw new NotFoundError(`Pedido '${orderId}' não encontrado.`);
       }
@@ -1973,7 +1998,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       return full;
     }
 
-    const idx = this.state.orders.findIndex((o) => o.id === orderId);
+    const idx = this.state.orders.findIndex((o) => o.id === orderId && !o.deleted_at);
     if (idx === -1) {
       throw new NotFoundError(`Pedido '${orderId}' não encontrado.`);
     }
@@ -2005,25 +2030,37 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async deleteOrder(orderId: string): Promise<void> {
+    const deletedAt = new Date().toISOString();
     const sb = getSupabaseClient();
     if (sb) {
-      const { data: existing } = await sb.from('orders').select('id').eq('id', orderId).maybeSingle();
+      const { data: existing } = await sb
+        .from('orders')
+        .select('id')
+        .eq('id', orderId)
+        .is('deleted_at', null)
+        .maybeSingle();
       if (!existing) {
         throw new NotFoundError(`Pedido '${orderId}' não encontrado.`);
       }
-      const { error } = await sb.from('orders').delete().eq('id', orderId);
+      const { error } = await sb
+        .from('orders')
+        .update({ deleted_at: deletedAt })
+        .eq('id', orderId);
       if (error) throw new Error(error.message);
-      this.state.orders = this.state.orders.filter((o) => o.id !== orderId);
-      this.state.examResults = this.state.examResults.filter((r) => r.order_id !== orderId);
+      this.state.orders = this.state.orders.map((o) =>
+        o.id === orderId ? { ...o, deleted_at: deletedAt } : o
+      );
       return;
     }
 
-    const idx = this.state.orders.findIndex((o) => o.id === orderId);
+    const idx = this.state.orders.findIndex((o) => o.id === orderId && !o.deleted_at);
     if (idx === -1) {
       throw new NotFoundError(`Pedido '${orderId}' não encontrado.`);
     }
-    this.state.orders.splice(idx, 1);
-    this.state.examResults = this.state.examResults.filter((r) => r.order_id !== orderId);
+    this.state.orders[idx] = {
+      ...this.state.orders[idx],
+      deleted_at: deletedAt,
+    };
   }
 
   public async updateOrderStatus(
@@ -2034,7 +2071,12 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   ): Promise<Order> {
     const sb = getSupabaseClient();
     if (sb) {
-      const { data: existing } = await sb.from('orders').select('id').eq('id', orderId).maybeSingle();
+      const { data: existing } = await sb
+        .from('orders')
+        .select('id')
+        .eq('id', orderId)
+        .is('deleted_at', null)
+        .maybeSingle();
       if (!existing) {
         throw new NotFoundError(`Pedido '${orderId}' não encontrado.`);
       }
@@ -2048,7 +2090,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       return refreshed;
     }
 
-    const idx = this.state.orders.findIndex((o) => o.id === orderId);
+    const idx = this.state.orders.findIndex((o) => o.id === orderId && !o.deleted_at);
     if (idx === -1) {
       throw new NotFoundError(`Pedido '${orderId}' não encontrado.`);
     }
