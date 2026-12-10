@@ -1,7 +1,7 @@
 import zlib from 'zlib';
 import { Invoice, Order, SampleLabel, Signature } from '../domain/entities';
 import {
-  buildHemogramaAlignedRows,
+  buildHemogramaAndExtraSections,
   decodeHtmlEntities,
   isHemogramaStructuredExam,
   isMaterialOrMethodKey,
@@ -968,7 +968,7 @@ export function buildOrderPdfBuffer(
         y -= rowH;
       };
 
-      const alignedRows = buildHemogramaAlignedRows({
+      const { hemogramaRows, extraEntries } = buildHemogramaAndExtraSections({
         fields,
         dynamicContent: rawDynamic,
         referenceSnapshot: resolvedRefSnapshot,
@@ -979,7 +979,7 @@ export function buildOrderPdfBuffer(
       drawHemogramaHeader(patientSpecies);
 
       let zebraIdx = 0;
-      for (const row of alignedRows) {
+      for (const row of hemogramaRows) {
         if (row.kind === 'section') {
           zebraIdx = 0;
           const secH = 16;
@@ -1060,6 +1060,69 @@ export function buildOrderPdfBuffer(
 
         y = rowBottom;
       }
+
+      // Em painéis mistos (Hemograma + Bioquímica), renderiza os demais parâmetros em tabela separada de 3 colunas
+      if (extraEntries.length > 0) {
+        y -= 8;
+        ensureSpace(54);
+        const secH = 16;
+        const secBottom = y - secH;
+        drawRectFill(M_LEFT, secBottom, CONTENT_W, secH, SECTION_BG_FILL);
+        drawRectStroke(M_LEFT, secBottom, CONTENT_W, secH, BORDER_STROKE, 0.45);
+        drawText('OUTROS PARÂMETROS / BIOQUÍMICA', M_LEFT + 6, y - 11, 7.5, true, NAVY_FILL);
+        y = secBottom;
+
+        drawTableHeader(patientSpecies);
+
+        extraEntries.forEach((item, extraIdx) => {
+          const labelLines = wrapHelveticaText(item.label, c1W - 12, 7.8, true);
+          const valLines = wrapHelveticaText(item.valueText, c2W - 12, 8.0, true);
+          const refLines = item.isObservation
+            ? ['-']
+            : splitPipeReferenceLines(item.referenceText || '-', c3W - 12, 7.4);
+
+          const maxLines = Math.max(labelLines.length, valLines.length, refLines.length);
+          const lineStep = 10.6;
+          const rowH = Math.max(20, maxLines * lineStep + 9);
+
+          if (ensureSpace(rowH)) {
+            drawTableHeader(patientSpecies);
+          }
+
+          const rowBottom = y - rowH;
+          drawRectFill(
+            M_LEFT,
+            rowBottom,
+            CONTENT_W,
+            rowH,
+            extraIdx % 2 === 1 ? ZEBRA_FILL : WHITE_FILL
+          );
+          drawRectStroke(M_LEFT, rowBottom, CONTENT_W, rowH, BORDER_STROKE, 0.45);
+          drawLine(M_LEFT + c1W, rowBottom, M_LEFT + c1W, y, BORDER_STROKE, 0.4);
+          drawLine(M_LEFT + c1W + c2W, rowBottom, M_LEFT + c1W + c2W, y, BORDER_STROKE, 0.4);
+
+          let ly = y - 12;
+          for (const l of labelLines) {
+            drawText(l, M_LEFT + 6, ly, 7.8, true, TEXT_DARK);
+            ly -= lineStep;
+          }
+
+          let vy = y - 12;
+          for (const v of valLines) {
+            drawText(v, M_LEFT + c1W + 6, vy, 8.0, true, TEAL_FILL);
+            vy -= lineStep;
+          }
+
+          let ry = y - 12;
+          for (const r of refLines) {
+            drawText(r, M_LEFT + c1W + c2W + 6, ry, 7.4, false, TEXT_MUTED);
+            ry -= lineStep;
+          }
+
+          y = rowBottom;
+        });
+      }
+
       y -= 10;
     } else {
       ensureSpace(38);

@@ -651,46 +651,359 @@ export function resolveExamReportMaterialAndMethod(
   };
 }
 
+export interface ExtraParameterRow {
+  key: string;
+  label: string;
+  valueText: string;
+  referenceText: string;
+  isObservation: boolean;
+}
+
+function normalizeHemoFieldKey(rawKey: string): string {
+  return String(rawKey || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function parseLocalizedNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/[^\d.,-]/g, '');
+  if (!cleaned) return null;
+  // Formato brasileiro com ponto de milhar: "9.400" ou "12.500,5"
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
+    return Number.isFinite(num) ? num : null;
+  }
+  // Vírgula decimal simples: "6,8" ou "1,5"
+  if (cleaned.includes(',') && !cleaned.includes('.')) {
+    const num = Number(cleaned.replace(',', '.'));
+    return Number.isFinite(num) ? num : null;
+  }
+  const num = Number(cleaned.replace(/,/g, ''));
+  return Number.isFinite(num) ? num : null;
+}
+
+function formatPtBrInteger(val: number): string {
+  const rounded = Math.round(val);
+  return String(rounded).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
 export function isHemogramaStructuredExam(
   exam: Pick<Exam, 'name' | 'code' | 'input_fields'> | undefined,
   dynamicContent: Record<string, unknown>
 ): boolean {
-  const filledKeys = new Set<string>(
+  const filledNormKeys = new Set<string>(
     Object.entries(dynamicContent || {})
-      .filter(([k, v]) => k !== '__rich_report_html__' && v !== undefined && v !== null && String(v).trim() !== '')
-      .map(([k]) => k)
+      .filter(
+        ([k, v]) =>
+          k !== '__rich_report_html__' &&
+          v !== undefined &&
+          v !== null &&
+          String(v).trim() !== ''
+      )
+      .map(([k]) => normalizeHemoFieldKey(k))
   );
-  const hasFilledEritro =
-    filledKeys.has('eritrocitos') ||
-    filledKeys.has('hemoglobina') ||
-    filledKeys.has('hematocrito');
-  const hasFilledLeuco =
-    filledKeys.has('bastonetes_rel') ||
-    filledKeys.has('segmentados_rel') ||
-    filledKeys.has('linfocitos_rel') ||
-    filledKeys.has('leucocitos_totais');
-  const hasBiochemKeys =
-    filledKeys.has('alt_tgp') ||
-    filledKeys.has('fosfatase_alcalina') ||
-    filledKeys.has('creatinina') ||
-    filledKeys.has('ureia') ||
-    filledKeys.has('ast_tgo') ||
-    filledKeys.has('ggt') ||
-    filledKeys.has('glicose') ||
-    filledKeys.has('colesterol');
 
-  // Nunca classificar painel bioquímico/check-up como Hemograma puro apenas pelo nome
-  if (hasBiochemKeys && !hasFilledEritro) {
+  const hasFilledEritro =
+    filledNormKeys.has('eritrocitos') ||
+    filledNormKeys.has('hemacias') ||
+    filledNormKeys.has('hemoglobina') ||
+    filledNormKeys.has('hematocrito');
+
+  const hasFilledLeuco =
+    filledNormKeys.has('leucocitos_totais') ||
+    filledNormKeys.has('leucocitos') ||
+    filledNormKeys.has('bastonetes_rel') ||
+    filledNormKeys.has('bastonetes_pct') ||
+    filledNormKeys.has('segmentados_rel') ||
+    filledNormKeys.has('segmentados_pct') ||
+    filledNormKeys.has('linfocitos_rel') ||
+    filledNormKeys.has('linfocitos_pct') ||
+    filledNormKeys.has('monocitos_rel') ||
+    filledNormKeys.has('monocitos_pct') ||
+    filledNormKeys.has('eosinofilos_rel') ||
+    filledNormKeys.has('eosinofilos_pct') ||
+    filledNormKeys.has('basofilos_rel') ||
+    filledNormKeys.has('basofilos_pct');
+
+  const hasFilledHemoExtra =
+    filledNormKeys.has('plaquetas') ||
+    filledNormKeys.has('vcm') ||
+    filledNormKeys.has('hcm') ||
+    filledNormKeys.has('chcm') ||
+    filledNormKeys.has('proteinas_plasmaticas') ||
+    filledNormKeys.has('proteina_plasmatica');
+
+  // Nunca classificar painel somente bioquímico como Hemograma apenas pelo nome
+  if (!hasFilledEritro && !hasFilledLeuco) {
     return false;
   }
 
-  if (hasFilledEritro && hasFilledLeuco) {
+  if (hasFilledEritro && (hasFilledLeuco || hasFilledHemoExtra)) {
     return true;
   }
 
   const normCode = String(exam?.code || '').trim().toUpperCase();
   const isPureHemoCode = normCode === '057' || normCode === '200' || normCode === 'HEMO-01';
-  return isPureHemoCode && hasFilledEritro;
+  return isPureHemoCode && (hasFilledEritro || hasFilledLeuco);
+}
+
+/**
+ * Separa os campos preenchidos em:
+ * 1. `hemogramaRows`: bloco agrupado de Hemograma (Eritrograma, Plaquetas, Leucograma com % + /mm³
+ *    calculado automaticamente quando `*_abs` não for informado, e Proteína Plasmática);
+ * 2. `extraEntries`: demais parâmetros preenchidos (ex.: Bioquímica em painéis mistos como Check Up 1),
+ *    para renderização em tabela separada "OUTROS PARÂMETROS / BIOQUÍMICA".
+ */
+export function buildHemogramaAndExtraSections(params: {
+  fields: Array<{ field_name: string; field_label?: string; unit?: string }>;
+  dynamicContent: Record<string, string | number | boolean>;
+  referenceSnapshot?: string;
+  matchedReferences?: ExamReference[];
+}): {
+  hemogramaRows: HemogramaAlignedRow[];
+  extraEntries: ExtraParameterRow[];
+} {
+  const { fields, dynamicContent, referenceSnapshot, matchedReferences } = params;
+  const isNonEmpty = (v: unknown): boolean =>
+    v !== undefined && v !== null && String(v).trim() !== '';
+
+  const fieldByName = new Map(fields.map((f) => [f.field_name, f]));
+  // Mapa de chave normalizada -> chave original presente no dynamicContent
+  const normToRawKey = new Map<string, string>();
+  for (const [rawKey, rawVal] of Object.entries(dynamicContent || {})) {
+    if (rawKey === '__rich_report_html__') continue;
+    if (!isNonEmpty(rawVal)) continue;
+    const norm = normalizeHemoFieldKey(rawKey);
+    if (!normToRawKey.has(norm)) {
+      normToRawKey.set(norm, rawKey);
+    }
+  }
+
+  const findRawKey = (candidates: string[]): string | null => {
+    for (const cand of candidates) {
+      if (
+        Object.prototype.hasOwnProperty.call(dynamicContent, cand) &&
+        isNonEmpty(dynamicContent[cand])
+      ) {
+        return cand;
+      }
+      const norm = normalizeHemoFieldKey(cand);
+      const found = normToRawKey.get(norm);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const consumed = new Set<string>(['__rich_report_html__']);
+  for (const k of Object.keys(dynamicContent || {})) {
+    if (isMaterialOrMethodKey(k)) {
+      consumed.add(k);
+    }
+  }
+
+  const hemogramaRows: HemogramaAlignedRow[] = [];
+
+  const getFieldLabel = (rawKey: string, fallback: string): string =>
+    fieldByName.get(rawKey)?.field_label || fallback;
+
+  const formatFieldVal = (rawKey: string, defaultUnit = ''): string => {
+    const rawStr = String(dynamicContent[rawKey] ?? '').trim();
+    const meta = fieldByName.get(rawKey);
+    const unitStr = meta?.unit !== undefined ? meta.unit : defaultUnit;
+    return unitStr && !rawStr.includes(unitStr) ? `${rawStr} ${unitStr}` : rawStr;
+  };
+
+  const pushSingleHemoRow = (candidates: string[], fallbackLabel: string, defaultUnit = '') => {
+    const rawKey = findRawKey(candidates);
+    if (!rawKey) return;
+    consumed.add(rawKey);
+    const label = getFieldLabel(rawKey, fallbackLabel);
+    const valueText = formatFieldVal(rawKey, defaultUnit);
+    const refText = resolveSideBySideReference(rawKey, label, referenceSnapshot, matchedReferences);
+    hemogramaRows.push({
+      kind: isDescriptiveOrObservationField(rawKey, label) ? 'observation' : 'data',
+      label,
+      valueText,
+      absoluteText: '',
+      referenceText: refText,
+    });
+  };
+
+  // 1. Eritrograma
+  const eritroSpecs: Array<{ keys: string[]; label: string; unit: string }> = [
+    { keys: ['eritrocitos', 'hemacias', 'rbc'], label: 'Hemácias', unit: '/mm³' },
+    { keys: ['hemoglobina', 'hb'], label: 'Hemoglobina', unit: 'g/dL' },
+    { keys: ['hematocrito', 'ht', 'vg'], label: 'Hematócrito', unit: '%' },
+    { keys: ['vcm'], label: 'V.C.M.', unit: 'fL' },
+    { keys: ['hcm'], label: 'H.C.M', unit: 'Pg' },
+    { keys: ['chcm'], label: 'C.H.C.M.', unit: '%' },
+    { keys: ['rdw'], label: 'R.D.W.', unit: '%' },
+  ];
+  const obsEritroKeys = ['observacao_eritrograma', 'observacoes_eritrograma', 'obs_eritrograma'];
+  const hasAnyEritro =
+    eritroSpecs.some((s) => findRawKey(s.keys) !== null) || findRawKey(obsEritroKeys) !== null;
+
+  if (hasAnyEritro) {
+    hemogramaRows.push({ kind: 'section', label: 'ERITROGRAMA' });
+    for (const spec of eritroSpecs) {
+      pushSingleHemoRow(spec.keys, spec.label, spec.unit);
+    }
+    pushSingleHemoRow(obsEritroKeys, 'Observação Eritrograma', '');
+  }
+
+  // 2. Plaquetas
+  const plaquetasKeys = ['plaquetas', 'plaqueta', 'contagem_de_plaquetas'];
+  if (findRawKey(plaquetasKeys)) {
+    hemogramaRows.push({ kind: 'section', label: 'PLAQUETAS' });
+    pushSingleHemoRow(plaquetasKeys, 'Plaquetas', '/mm³');
+  }
+
+  // 3. Leucograma (com cálculo automático de /mm³ a partir de leucocitos_totais quando *_abs não vier preenchido)
+  const leucoTotalKeys = ['leucocitos_totais', 'leucocitos', 'wbc'];
+  const leucoTotalRawKey = findRawKey(leucoTotalKeys);
+  const leucoTotalNum = leucoTotalRawKey ? parseLocalizedNumber(dynamicContent[leucoTotalRawKey]) : null;
+
+  const diffSpecs: Array<{ relKeys: string[]; absKeys: string[]; label: string }> = [
+    {
+      relKeys: ['bastonetes_rel', 'bastonetes_pct', 'bastonetes_percentual', 'bastonetes'],
+      absKeys: ['bastonetes_abs', 'bastonetes_absoluto'],
+      label: 'Bastonetes',
+    },
+    {
+      relKeys: ['segmentados_rel', 'segmentados_pct', 'segmentados_percentual', 'segmentados'],
+      absKeys: ['segmentados_abs', 'segmentados_absoluto'],
+      label: 'Segmentados',
+    },
+    {
+      relKeys: ['linfocitos_rel', 'linfocitos_pct', 'linfocitos_percentual', 'linfocitos'],
+      absKeys: ['linfocitos_abs', 'linfocitos_absoluto'],
+      label: 'Linfócitos',
+    },
+    {
+      relKeys: ['monocitos_rel', 'monocitos_pct', 'monocitos_percentual', 'monocitos'],
+      absKeys: ['monocitos_abs', 'monocitos_absoluto'],
+      label: 'Monócitos',
+    },
+    {
+      relKeys: ['eosinofilos_rel', 'eosinofilos_pct', 'eosinofilos_percentual', 'eosinofilos'],
+      absKeys: ['eosinofilos_abs', 'eosinofilos_absoluto'],
+      label: 'Eosinófilos',
+    },
+    {
+      relKeys: ['basofilos_rel', 'basofilos_pct', 'basofilos_percentual', 'basofilos'],
+      absKeys: ['basofilos_abs', 'basofilos_absoluto'],
+      label: 'Basófilos',
+    },
+  ];
+  const obsLeucoKeys = ['observacao_leucograma', 'observacoes_leucograma', 'obs_leucograma'];
+
+  const hasAnyLeuco =
+    leucoTotalRawKey !== null ||
+    diffSpecs.some((d) => findRawKey(d.relKeys) !== null || findRawKey(d.absKeys) !== null) ||
+    findRawKey(obsLeucoKeys) !== null;
+
+  if (hasAnyLeuco) {
+    hemogramaRows.push({ kind: 'section', label: 'LEUCOGRAMA' });
+    pushSingleHemoRow(leucoTotalKeys, 'Leucócitos Totais', '/mm³');
+
+    for (const spec of diffSpecs) {
+      const relRawKey = findRawKey(spec.relKeys);
+      const absRawKey = findRawKey(spec.absKeys);
+      if (!relRawKey && !absRawKey) continue;
+
+      let relVal = '';
+      if (relRawKey) {
+        consumed.add(relRawKey);
+        relVal = formatFieldVal(relRawKey, '%');
+      }
+
+      let absVal = '';
+      if (absRawKey) {
+        consumed.add(absRawKey);
+        absVal = formatFieldVal(absRawKey, '/mm³');
+      } else if (relRawKey && leucoTotalNum !== null) {
+        const pctNum = parseLocalizedNumber(dynamicContent[relRawKey]);
+        if (pctNum !== null && pctNum >= 0) {
+          absVal = `${formatPtBrInteger((leucoTotalNum * pctNum) / 100)} /mm³`;
+        }
+      }
+
+      const relRef = resolveSideBySideReference(
+        relRawKey || spec.relKeys[0],
+        relRawKey ? getFieldLabel(relRawKey, `${spec.label} (%)`) : `${spec.label} (%)`,
+        referenceSnapshot,
+        matchedReferences
+      );
+      const absRef = resolveSideBySideReference(
+        absRawKey || spec.absKeys[0],
+        absRawKey ? getFieldLabel(absRawKey, `${spec.label} (/mm³)`) : `${spec.label} (/mm³)`,
+        referenceSnapshot,
+        matchedReferences
+      );
+      let combinedRef = relRef;
+      if (relRef === '—' && absRef !== '—') {
+        combinedRef = absRef;
+      } else if (relRef !== '—' && absRef !== '—' && relRef !== absRef) {
+        combinedRef = `${relRef} | ${absRef}`;
+      }
+
+      hemogramaRows.push({
+        kind: 'data',
+        label: spec.label,
+        valueText: relVal || '—',
+        absoluteText: absVal,
+        referenceText: combinedRef,
+      });
+    }
+
+    pushSingleHemoRow(obsLeucoKeys, 'Observação Leucograma', '');
+  }
+
+  // 4. Proteína Plasmática (não confundir com Proteínas Totais / Proteína sérica da bioquímica)
+  const pptKeys = ['proteinas_plasmaticas', 'proteina_plasmatica', 'ppt'];
+  if (findRawKey(pptKeys)) {
+    hemogramaRows.push({ kind: 'section', label: 'PROTEÍNA PLASMÁTICA' });
+    pushSingleHemoRow(pptKeys, 'Proteínas Plasmáticas', 'g/dL');
+  }
+
+  // 5. Demais parâmetros preenchidos (Bioquímica / outros analitos de painéis mistos)
+  const extraEntries: ExtraParameterRow[] = [];
+  const pushExtra = (rawKey: string, fallbackLabel: string, defaultUnit = '') => {
+    consumed.add(rawKey);
+    const label = getFieldLabel(rawKey, fallbackLabel);
+    const valueText = formatFieldVal(rawKey, defaultUnit);
+    const isObs = isDescriptiveOrObservationField(rawKey, label);
+    const refText = isObs
+      ? '—'
+      : resolveSideBySideReference(rawKey, label, referenceSnapshot, matchedReferences);
+    extraEntries.push({
+      key: rawKey,
+      label,
+      valueText,
+      referenceText: refText,
+      isObservation: isObs,
+    });
+  };
+
+  for (const f of fields) {
+    if (consumed.has(f.field_name)) continue;
+    if (isNonEmpty(dynamicContent[f.field_name])) {
+      pushExtra(f.field_name, f.field_label || f.field_name, f.unit || '');
+    }
+  }
+  for (const [k, v] of Object.entries(dynamicContent || {})) {
+    if (consumed.has(k)) continue;
+    if (isNonEmpty(v)) {
+      pushExtra(k, k, '');
+    }
+  }
+
+  return { hemogramaRows, extraEntries };
 }
 
 /**
@@ -704,150 +1017,17 @@ export function buildHemogramaAlignedRows(params: {
   referenceSnapshot?: string;
   matchedReferences?: ExamReference[];
 }): HemogramaAlignedRow[] {
-  const { fields, dynamicContent, referenceSnapshot, matchedReferences } = params;
-  const fieldByName = new Map(fields.map((f) => [f.field_name, f]));
-  const isNonEmpty = (v: unknown): boolean =>
-    v !== undefined && v !== null && String(v).trim() !== '';
-
-  const consumed = new Set<string>(['__rich_report_html__']);
-  for (const k of Object.keys(dynamicContent || {})) {
-    if (isMaterialOrMethodKey(k)) {
-      consumed.add(k);
-    }
-  }
-  const rows: HemogramaAlignedRow[] = [];
-
-  const getFieldValue = (key: string): string | null => {
-    if (!Object.prototype.hasOwnProperty.call(dynamicContent, key)) return null;
-    const raw = dynamicContent[key];
-    if (!isNonEmpty(raw)) return null;
-    consumed.add(key);
-    const meta = fieldByName.get(key);
-    const unit = meta?.unit ? ` ${meta.unit}` : '';
-    return `${String(raw).trim()}${unit}`;
-  };
-
-  const getFieldLabel = (key: string, fallback: string): string =>
-    fieldByName.get(key)?.field_label || fallback;
-
-  const pushSingleDataRow = (key: string, fallbackLabel: string, defaultUnit = '') => {
-    if (!Object.prototype.hasOwnProperty.call(dynamicContent, key)) return;
-    const raw = dynamicContent[key];
-    if (!isNonEmpty(raw)) return;
-    consumed.add(key);
-    const meta = fieldByName.get(key);
-    const label = meta?.field_label || fallbackLabel;
-    const unitStr = meta?.unit ?? defaultUnit;
-    const rawStr = String(raw).trim();
-    const valueText = unitStr && !rawStr.includes(unitStr) ? `${rawStr} ${unitStr}` : rawStr;
-    const refText = resolveSideBySideReference(key, label, referenceSnapshot, matchedReferences);
-    rows.push({
-      kind: isDescriptiveOrObservationField(key, label) ? 'observation' : 'data',
-      label,
-      valueText,
+  const { hemogramaRows, extraEntries } = buildHemogramaAndExtraSections(params);
+  return [
+    ...hemogramaRows,
+    ...extraEntries.map((e) => ({
+      kind: (e.isObservation ? 'observation' : 'data') as HemogramaAlignedRow['kind'],
+      label: e.label,
+      valueText: e.valueText,
       absoluteText: '',
-      referenceText: refText,
-    });
-  };
-
-  // 1. Eritrograma
-  const eritroKeys: Array<[string, string, string]> = [
-    ['eritrocitos', 'Hemácias', '/mm³'],
-    ['hemoglobina', 'Hemoglobina', 'g/dL'],
-    ['hematocrito', 'Hematócrito', '%'],
-    ['vcm', 'V.C.M.', 'fL'],
-    ['hcm', 'H.C.M', 'Pg'],
-    ['chcm', 'C.H.C.M.', '%'],
-    ['rdw', 'R.D.W.', '%'],
+      referenceText: e.referenceText,
+    })),
   ];
-  const hasAnyEritro =
-    eritroKeys.some(([k]) => isNonEmpty(dynamicContent[k])) ||
-    isNonEmpty(dynamicContent.observacao_eritrograma);
-  if (hasAnyEritro) {
-    rows.push({ kind: 'section', label: 'ERITROGRAMA' });
-    for (const [k, lbl, unit] of eritroKeys) {
-      pushSingleDataRow(k, lbl, unit);
-    }
-    pushSingleDataRow('observacao_eritrograma', 'Observação Eritrograma', '');
-  }
-
-  // 2. Plaquetas
-  if (isNonEmpty(dynamicContent.plaquetas)) {
-    rows.push({ kind: 'section', label: 'PLAQUETAS' });
-    pushSingleDataRow('plaquetas', 'Plaquetas', '/mm³');
-  }
-
-  // 3. Leucograma
-  const hasAnyLeuco =
-    isNonEmpty(dynamicContent.leucocitos_totais) ||
-    HEMOGRAMA_DIFF_PAIRS.some(
-      (p) => isNonEmpty(dynamicContent[p.relKey]) || isNonEmpty(dynamicContent[p.absKey])
-    ) ||
-    isNonEmpty(dynamicContent.observacao_leucograma);
-
-  if (hasAnyLeuco) {
-    rows.push({ kind: 'section', label: 'LEUCOGRAMA' });
-    pushSingleDataRow('leucocitos_totais', 'Leucócitos Totais', '/mm³');
-
-    for (const pair of HEMOGRAMA_DIFF_PAIRS) {
-      const hasRel = isNonEmpty(dynamicContent[pair.relKey]);
-      const hasAbs = isNonEmpty(dynamicContent[pair.absKey]);
-      if (!hasRel && !hasAbs) continue;
-
-      const relVal = hasRel ? getFieldValue(pair.relKey) || '' : '';
-      const absVal = hasAbs ? getFieldValue(pair.absKey) || '' : '';
-      const relRef = resolveSideBySideReference(
-        pair.relKey,
-        getFieldLabel(pair.relKey, `${pair.label} (%)`),
-        referenceSnapshot,
-        matchedReferences
-      );
-      const absRef = resolveSideBySideReference(
-        pair.absKey,
-        getFieldLabel(pair.absKey, `${pair.label} (/mm³)`),
-        referenceSnapshot,
-        matchedReferences
-      );
-      let combinedRef = relRef;
-      if (relRef === '—' && absRef !== '—') {
-        combinedRef = absRef;
-      } else if (relRef !== '—' && absRef !== '—' && relRef !== absRef) {
-        combinedRef = `${relRef} | ${absRef}`;
-      }
-
-      rows.push({
-        kind: 'data',
-        label: pair.label,
-        valueText: relVal || '—',
-        absoluteText: absVal,
-        referenceText: combinedRef,
-      });
-    }
-
-    pushSingleDataRow('observacao_leucograma', 'Observação Leucograma', '');
-  }
-
-  // 4. Proteína Plasmática
-  if (isNonEmpty(dynamicContent.proteinas_plasmaticas)) {
-    rows.push({ kind: 'section', label: 'PROTEÍNA PLASMÁTICA' });
-    pushSingleDataRow('proteinas_plasmaticas', 'Proteínas Plasmáticas', 'g/dL');
-  }
-
-  // 5. Demais campos (ex.: Material, Método ou campos extras)
-  for (const f of fields) {
-    if (consumed.has(f.field_name)) continue;
-    if (isNonEmpty(dynamicContent[f.field_name])) {
-      pushSingleDataRow(f.field_name, f.field_label || f.field_name, f.unit || '');
-    }
-  }
-  for (const [k, v] of Object.entries(dynamicContent || {})) {
-    if (consumed.has(k)) continue;
-    if (isNonEmpty(v)) {
-      pushSingleDataRow(k, k, '');
-    }
-  }
-
-  return rows;
 }
 
 /**
@@ -1002,7 +1182,7 @@ export class ReportRendererService {
         rawRichHtml
       )}</div>`;
     } else if (isHemograma) {
-      const alignedRows = buildHemogramaAlignedRows({
+      const { hemogramaRows, extraEntries } = buildHemogramaAndExtraSections({
         fields: exam.input_fields || [],
         dynamicContent: result.dynamic_content || {},
         referenceSnapshot: result.reference_snapshot,
@@ -1010,7 +1190,7 @@ export class ReportRendererService {
       });
 
       let zebraIdx = 0;
-      const hemoRowsHtml = alignedRows
+      const hemoRowsHtml = hemogramaRows
         .map((row) => {
           if (row.kind === 'section') {
             zebraIdx = 0;
@@ -1035,6 +1215,36 @@ export class ReportRendererService {
         })
         .join('');
 
+      let extraSectionHtml = '';
+      if (extraEntries.length > 0) {
+        const extraRowsHtml = extraEntries
+          .map((item, idx) => {
+            const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
+            const labelHtml = escapeHtml(decodeHtmlEntities(item.label));
+            const valHtml = escapeHtml(decodeHtmlEntities(item.valueText));
+            const refHtml = item.isObservation
+              ? '—'
+              : formatReferenceLinesHtml(item.referenceText || '—');
+            return `<tr style="background:${rowBg};">
+              <td style="padding:7px 10px;border:1px solid #cbd5e1;font-weight:600;color:#334155;vertical-align:top;">${labelHtml}</td>
+              <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#0b2240;font-weight:700;vertical-align:top;">${valHtml}</td>
+              <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#334155;font-size:11.5px;line-height:1.45;white-space:pre-line;vertical-align:top;">${refHtml}</td>
+            </tr>`;
+          })
+          .join('');
+
+        extraSectionHtml = `<div class="vetlife-mixed-extra-section" style="margin-top:12px;"><div style="background:#e6f4f4;border:1px solid #cbd5e1;border-bottom:none;padding:6px 10px;font-weight:800;color:#0b2240;letter-spacing:0.5px;font-size:11px;text-transform:uppercase;">OUTROS PARÂMETROS / BIOQUÍMICA</div><table class="vetlife-extra-params-table" style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0;font-size:12px;">
+          <thead>
+            <tr style="background:#118a8a;color:#ffffff;text-align:left;">
+              <th style="padding:8px 10px;border:1px solid #118a8a;width:36%;font-weight:700;">Parâmetro Analisado</th>
+              <th style="padding:8px 10px;border:1px solid #118a8a;width:26%;font-weight:700;">Resultado Obtido</th>
+              <th style="padding:8px 10px;border:1px solid #118a8a;width:38%;font-weight:700;">Valores de Referência (${escapeHtml(patient.species)})</th>
+            </tr>
+          </thead>
+          <tbody>${extraRowsHtml}</tbody>
+        </table></div>`;
+      }
+
       resultadosContent = `<div style="margin-top:12px;margin-bottom:14px;clear:both;display:block;"><table class="vetlife-hemograma-table" style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0;font-size:12px;">
       <thead>
         <tr style="background:#118a8a;color:#ffffff;text-align:left;">
@@ -1045,7 +1255,7 @@ export class ReportRendererService {
         </tr>
       </thead>
       <tbody>${hemoRowsHtml}</tbody>
-    </table>${materialMethodFooterHtml}</div>`;
+    </table>${extraSectionHtml}${materialMethodFooterHtml}</div>`;
     } else {
       const analyteEntries = visibleEntries.filter(([key]) => !isMaterialOrMethodKey(key));
       const resultsRows = analyteEntries

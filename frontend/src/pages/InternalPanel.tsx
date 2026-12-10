@@ -780,7 +780,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           species,
           gender,
           ageDays,
-          r.exam_id
+          r.exam_id,
+          r.exam_name || examMeta?.name
         );
         const isLiveTarget = Boolean(liveEdit?.resultId && r.id === liveEdit.resultId);
         const rawDynamic = isLiveTarget
@@ -1692,7 +1693,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       species,
       gender,
       ageDays,
-      currentResultItem.exam_id
+      currentResultItem.exam_id,
+      currentResultItem.exam_name || currentExamMeta?.name
     );
     if (!baseRef && !enrichedText) return null;
     return baseRef
@@ -2062,6 +2064,89 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     await api.saveExamFields(examId, nextFields);
     await loadAllData();
     showToast('Campo removido do exame.');
+  };
+
+  const handleImportHemogramaFields = async () => {
+    const targetExam = exams.find((ex) => ex.id === configExamIdForFields);
+    if (!targetExam) return;
+
+    const normalizeFieldKeyLocal = (s: string) =>
+      String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+
+    const standardHemogramaFields: Array<{
+      field_name: string;
+      field_label: string;
+      field_type: FieldType;
+      unit?: string;
+    }> = [
+      { field_name: 'eritrocitos', field_label: 'Hemácias (Eritrócitos)', field_type: 'number', unit: 'milhões/mm³' },
+      { field_name: 'hemoglobina', field_label: 'Hemoglobina', field_type: 'number', unit: 'g/dL' },
+      { field_name: 'hematocrito', field_label: 'Hematócrito', field_type: 'number', unit: '%' },
+      { field_name: 'vcm', field_label: 'V.C.M.', field_type: 'number', unit: 'fL' },
+      { field_name: 'hcm', field_label: 'H.C.M.', field_type: 'number', unit: 'pg' },
+      { field_name: 'chcm', field_label: 'C.H.C.M.', field_type: 'number', unit: '%' },
+      { field_name: 'observacao_eritrograma', field_label: 'Observação Eritrograma', field_type: 'text' },
+      { field_name: 'plaquetas', field_label: 'Plaquetas', field_type: 'number', unit: '/mm³' },
+      { field_name: 'leucocitos_totais', field_label: 'Leucócitos Totais', field_type: 'number', unit: '/mm³' },
+      { field_name: 'bastonetes_pct', field_label: 'Bastonetes (%)', field_type: 'number', unit: '%' },
+      { field_name: 'segmentados_pct', field_label: 'Segmentados (%)', field_type: 'number', unit: '%' },
+      { field_name: 'linfocitos_pct', field_label: 'Linfócitos (%)', field_type: 'number', unit: '%' },
+      { field_name: 'monocitos_pct', field_label: 'Monócitos (%)', field_type: 'number', unit: '%' },
+      { field_name: 'eosinofilos_pct', field_label: 'Eosinófilos (%)', field_type: 'number', unit: '%' },
+      { field_name: 'basofilos_pct', field_label: 'Basófilos (%)', field_type: 'number', unit: '%' },
+      { field_name: 'observacao_leucograma', field_label: 'Observação Leucograma', field_type: 'text' },
+      { field_name: 'proteina_plasmatica', field_label: 'Proteína Plasmática', field_type: 'number', unit: 'g/dL' },
+    ];
+
+    const existingFields = targetExam.input_fields || [];
+    const existingKeys = new Set(
+      existingFields.flatMap((f) => [
+        normalizeFieldKeyLocal(f.field_name),
+        normalizeFieldKeyLocal(f.field_label || ''),
+      ])
+    );
+    // Also treat "hemacias" as equivalent to "eritrocitos" so we don't duplicate
+    if (existingKeys.has('hemacias') || existingKeys.has('eritrocitos')) {
+      existingKeys.add('hemacias');
+      existingKeys.add('eritrocitos');
+    }
+
+    const baseOrder = existingFields.reduce(
+      (max, f) => Math.max(max, Number(f.display_order) || 0),
+      0
+    );
+    const toAdd: ExamInputField[] = [];
+    standardHemogramaFields.forEach((tpl, idx) => {
+      const normName = normalizeFieldKeyLocal(tpl.field_name);
+      if (existingKeys.has(normName)) return;
+      existingKeys.add(normName);
+      toAdd.push({
+        id: `fld-hemo-${Date.now()}-${idx}`,
+        exam_id: targetExam.id,
+        field_name: tpl.field_name,
+        field_label: tpl.field_label,
+        field_type: tpl.field_type,
+        unit: tpl.unit,
+        is_required: false,
+        display_order: baseOrder + toAdd.length + 1,
+      });
+    });
+
+    if (toAdd.length === 0) {
+      showToast(`O exame [${targetExam.code}] já possui todos os campos padrão de Hemograma.`);
+      return;
+    }
+
+    await api.saveExamFields(targetExam.id, [...existingFields, ...toAdd]);
+    await loadAllData();
+    showToast(
+      `${toAdd.length} campo(s) padrão de Hemograma importado(s) para [${targetExam.code}]!`
+    );
   };
 
   const handleApplyPercentageAdjustment = async () => {
@@ -6143,13 +6228,23 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                       }}
                     />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setFieldModalOpen(true)}
-                    className="w-full sm:w-auto px-4 py-2 rounded-full bg-[#0071e3] text-white text-[12px] font-semibold hover:opacity-95 transition cursor-pointer shrink-0"
-                  >
-                    + Novo Campo Dinâmico
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => void handleImportHemogramaFields()}
+                      title="Adiciona os 17 campos padronizados do Hemograma Completo sem duplicar os existentes"
+                      className="w-full sm:w-auto px-4 py-2 rounded-full bg-[#e8f5f5] hover:bg-[#d6eeee] text-[#0b2240] border border-[#118a8a]/30 text-[12px] font-semibold transition cursor-pointer shrink-0"
+                    >
+                      + Importar campos de Hemograma
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFieldModalOpen(true)}
+                      className="w-full sm:w-auto px-4 py-2 rounded-full bg-[#0071e3] text-white text-[12px] font-semibold hover:opacity-95 transition cursor-pointer shrink-0"
+                    >
+                      + Novo Campo Dinâmico
+                    </button>
+                  </div>
                 </div>
                 <h3 className="font-display text-[19px] sm:text-[21px] font-semibold text-[#1d1d1f]">
                   Campos de Entrada Configurados para o Exame Selecionado (

@@ -179,7 +179,21 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
   const examCode = currentResultItem?.exam_code || currentExamMeta?.code || 'EXAME';
   const examName = currentResultItem?.exam_name || currentExamMeta?.name || 'Exame';
-  const isHemograma = isHemogramaExam(examCode, examName, Object.entries(dynamicValues || {}));
+  const hasHemogramaFields = useMemo(() => {
+    if (isHemogramaExam(examCode, examName, Object.entries(dynamicValues || {}))) {
+      return true;
+    }
+    const allKeys = [
+      ...dynamicFieldsToRender.map((f) => normalizeKey(f.field_name)),
+      ...Object.keys(dynamicValues || {}).map((k) => normalizeKey(k)),
+    ];
+    return allKeys.some(
+      (nk) =>
+        LEUCO_TOTAL_KEYS.includes(nk) ||
+        HEMOGRAMA_DIFF_PAIRS.some((p) => p.pctKeys.includes(nk) || p.absKeys.includes(nk))
+    );
+  }, [examCode, examName, dynamicFieldsToRender, dynamicValues]);
+  const isHemograma = hasHemogramaFields;
   const reportMode = currentExamMeta?.report_mode;
   const defaultReportHtml = (currentExamMeta?.default_report_html || '').trim();
 
@@ -677,6 +691,23 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
                         className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
                       />
                     )}
+                    {(() => {
+                      if (!isHemograma) return null;
+                      const nk = normalizeKey(fld.field_name);
+                      const isDiffPct = HEMOGRAMA_DIFF_PAIRS.some((p) => p.pctKeys.includes(nk));
+                      if (!isDiffPct) return null;
+                      const totalKey = Object.keys(dynamicValues || {}).find((k) =>
+                        LEUCO_TOTAL_KEYS.includes(normalizeKey(k))
+                      );
+                      const totalNum = totalKey ? parseBrNumber(dynamicValues[totalKey]) : null;
+                      const pctNum = parseBrNumber(val);
+                      if (totalNum === null || pctNum === null) return null;
+                      return (
+                        <p className="mt-0.5 text-[10px] font-mono font-semibold text-[#118a8a]">
+                          Absoluto: {formatBrInteger((totalNum * pctNum) / 100)} /mm³
+                        </p>
+                      );
+                    })()}
                     {conciseRefHint && (
                       <p
                         className="mt-1 text-[10px] text-[#707070] truncate"

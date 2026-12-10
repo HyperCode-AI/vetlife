@@ -1619,10 +1619,182 @@ async function runCrudUnitTests(): Promise<void> {
     );
 
     await examUC.deleteExam(createdPanel.id);
-    console.log('✅ [17/17] Unit Test: report_material/report_method editáveis (CRUD, precedência, HTML, PDF e Etiquetas)');
+    console.log('✅ [17/18] Unit Test: report_material/report_method editáveis (CRUD, precedência, HTML, PDF e Etiquetas)');
   }
 
-  console.log('\n🎉 TODOS OS 17 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 18. UNIT TEST: PAINEL MISTO (HEMOGRAMA + BIOQUÍMICA) & HERANÇA DE REFS [057]
+  // =========================================================================
+  {
+    const refResolver = new ReferenceResolverService();
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const allExams = await examUC.listExams();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+
+    const hemo057 = allExams.find((e) => e.code === '057')!;
+    const checkup000 = allExams.find((e) => e.code === '000')!;
+
+    // 18a. Herança automática de referência do [057] HEMOGRAMA COMPLETO em painel composto [000]
+    const allRefsForMixed = [
+      {
+        id: 'ref-057-canino-filhote',
+        exam_id: hemo057.id,
+        parameter_name: 'Hemograma Canino Filhote',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 365,
+        reference_text_content:
+          'Eritrócitos: 4,5 a 6,5 milhões/µL | Hemoglobina: 10,0 a 15,0 g/dL | Hematócrito: 32 a 45% | Plaquetas: 200 a 500 mil/µL | Leucócitos Totais: 7.000 a 18.500 /µL',
+      },
+      {
+        id: 'ref-057-canino-adulto',
+        exam_id: hemo057.id,
+        parameter_name: 'Hemograma Canino Adulto',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 366,
+        max_age_days: 9125,
+        reference_text_content:
+          'Eritrócitos: 5,5 a 8,5 milhões/µL | Hemoglobina: 12,0 a 18,0 g/dL | Hematócrito: 37 a 55% | Plaquetas: 175 a 500 mil/µL | Leucócitos Totais: 6.000 a 17.000 /µL | Segmentados: 60 a 77% | Proteína Plasmática: 6,0 a 8,0 g/dL',
+      },
+      {
+        id: 'ref-000-bioq-canino',
+        exam_id: checkup000.id,
+        parameter_name: 'Bioquímica Check Up 1',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content:
+          'ALT (TGP): 10 a 109 U/L | Fosfatase Alcalina (FA): 20 a 156 U/L | Ureia: 21 a 60 mg/dL | Creatinina: 0,5 a 1,5 mg/dL | Proteínas Totais: 5,4 a 7,5 g/dL',
+      },
+    ];
+
+    const resolvedMixedRefs = refResolver.resolveReferencesForPatient(
+      allRefsForMixed,
+      checkup000.id,
+      'Canino',
+      'M',
+      730, // adulto (2 anos)
+      {
+        inputFields: checkup000.input_fields,
+        allExams,
+      }
+    );
+    assert.ok(
+      resolvedMixedRefs.some((r) => r.id === 'ref-000-bioq-canino'),
+      'Painel 000 deve manter sua própria referência bioquímica'
+    );
+    assert.ok(
+      resolvedMixedRefs.some((r) => r.id === 'ref-057-canino-adulto'),
+      'Painel 000 deve herdar automaticamente a referência de Canino Adulto do [057]'
+    );
+    assert.ok(
+      !resolvedMixedRefs.some((r) => r.id === 'ref-057-canino-filhote'),
+      'Painel 000 não deve herdar faixa etária incorreta (filhote) para paciente adulto'
+    );
+
+    const mixedSnapshot = refResolver.buildReferenceSnapshotText(resolvedMixedRefs);
+
+    // 18b. Renderização de Painel Misto (chaves com acento + *_pct sem *_abs + Bioquímica)
+    const mixedContent: Record<string, string> = {
+      'eritrócitos': '6,8',
+      hemoglobina: '15,2',
+      'hematócrito': '45',
+      plaquetas: '280.000',
+      leucocitos_totais: '9.400',
+      bastonetes_pct: '1',
+      segmentados_pct: '68',
+      proteina_plasmatica: '6,9',
+      alt_tgp: '42',
+      fosfatase_alcalina: '85',
+      ureia: '35',
+      creatinina: '1,0',
+      proteinas_totais: '6,5',
+    };
+
+    assert.strictEqual(
+      isHemogramaStructuredExam(checkup000, mixedContent),
+      true,
+      'Painel misto com campos de Hemograma preenchidos deve ativar layout agrupado'
+    );
+
+    const mixedResult = {
+      id: 'res-mixed-000',
+      order_id: baseOrder.id,
+      exam_id: checkup000.id,
+      exam: checkup000,
+      applied_price: 150,
+      dynamic_content: mixedContent,
+      reference_snapshot: mixedSnapshot,
+      matched_references: resolvedMixedRefs,
+      rich_report_html: null,
+      attachments: [],
+      pdf_url: null,
+      released_at: new Date().toISOString(),
+      released_by: 'usr-biomed-001',
+    };
+
+    // HTML
+    const mixedHtml = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: checkup000,
+      result: mixedResult,
+    });
+    assert.ok(mixedHtml.includes('vetlife-hemograma-table'), 'HTML de painel misto deve renderizar bloco Hemograma');
+    assert.ok(mixedHtml.includes('6.392 /mm³'), 'HTML de painel misto deve calcular automaticamente absoluto /mm³ (68% de 9.400 = 6.392)');
+    assert.ok(mixedHtml.includes('5,5 a 8,5 milhões/µL'), 'HTML de painel misto deve usar referência herdada do [057] para Hemácias');
+    assert.ok(mixedHtml.includes('vetlife-mixed-extra-section'), 'HTML de painel misto deve renderizar seção separada OUTROS PARÂMETROS / BIOQUÍMICA');
+    assert.ok(mixedHtml.includes('OUTROS PARÂMETROS / BIOQUÍMICA'));
+    assert.ok(mixedHtml.includes('0,5 a 1,5 mg/dL'), 'Tabela extra deve manter referência individual da Creatinina');
+    assert.ok(mixedHtml.includes('21 a 60 mg/dL'), 'Tabela extra deve manter referência individual da Ureia');
+    assert.ok(mixedHtml.includes('5,4 a 7,5 g/dL'), 'Tabela extra deve manter referência de Proteínas Totais separada da Proteína Plasmática');
+
+    // PDF nativo
+    const mixedPdfStr = buildOrderPdfBuffer({ ...baseOrder, results: [mixedResult] }, mixedResult.id).toString('latin1');
+    assert.ok(mixedPdfStr.includes('ERITROGRAMA') && mixedPdfStr.includes('LEUCOGRAMA'), 'PDF de painel misto deve conter seções do Hemograma');
+    assert.ok(
+      mixedPdfStr.includes(encodePdfWinAnsiLiteral('6.392 /mm³')),
+      'PDF de painel misto deve conter valor absoluto /mm³ calculado automaticamente'
+    );
+    assert.ok(
+      mixedPdfStr.includes(encodePdfWinAnsiLiteral('OUTROS PARÂMETROS / BIOQUÍMICA')),
+      'PDF de painel misto deve conter seção separada OUTROS PARÂMETROS / BIOQUÍMICA'
+    );
+    assert.ok(mixedPdfStr.includes('0,5 a 1,5 mg/dL'), 'PDF de painel misto deve conter referência da Creatinina na tabela extra');
+
+    // 18c. Painel somente Bioquímico (sem campos de Hemograma preenchidos) continua como tabela normal de 3 colunas
+    const bioOnlyResult = {
+      ...mixedResult,
+      id: 'res-bio-only-000',
+      dynamic_content: { alt_tgp: '42', creatinina: '1,0', ureia: '35' },
+    };
+    assert.strictEqual(
+      isHemogramaStructuredExam(checkup000, bioOnlyResult.dynamic_content),
+      false,
+      'Painel sem campos de Hemograma preenchidos não deve virar Hemograma'
+    );
+    const bioOnlyHtml = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: checkup000,
+      result: bioOnlyResult,
+    });
+    assert.ok(!bioOnlyHtml.includes('vetlife-hemograma-table'), 'Painel somente bioquímico deve renderizar tabela normal de 3 colunas');
+    assert.ok(!bioOnlyHtml.includes('vetlife-mixed-extra-section'), 'Painel somente bioquímico não deve renderizar bloco misto');
+
+    console.log('✅ [18/18] Unit Test: Painel Misto (Hemograma + Bioquímica), cálculo /mm³ e herança de refs [057]');
+  }
+
+  console.log('\n🎉 TODOS OS 18 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

@@ -674,20 +674,81 @@ export function enrichReferenceSnapshotWithIndividualExams(
   species: string,
   gender: string,
   ageDays: number,
-  currentExamId?: string
+  currentExamId?: string,
+  currentExamName?: string
 ): string {
-  if (!inputFields || inputFields.length <= 1 || !allExams.length || !allReferences.length) {
+  if (!allExams.length || !allReferences.length) {
     return baseSnapshot;
   }
 
+  let effective = String(baseSnapshot || '').trim();
+  const seenLines = new Set(
+    effective
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+  );
+
+  // 1. Automatic inheritance of [057] Hemograma Completo references for composite panels containing Hemograma
+  const normCurrentName = String(currentExamName || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const hasHemoFieldConfigured = Array.isArray(inputFields)
+    ? inputFields.some((f) => HEMOGRAMA_CORE_KEYS.has(normalizeFieldKey(f.field_name)))
+    : false;
+  const panelIncludesHemograma =
+    hasHemoFieldConfigured || normCurrentName.includes('hemograma');
+
+  if (panelIncludesHemograma) {
+    const hemoCatalogExam =
+      allExams.find(
+        (ex) =>
+          ex.id !== currentExamId &&
+          ['057', '200', 'HEMO-01'].includes(String(ex.code || '').trim().toUpperCase())
+      ) ||
+      allExams.find((ex) => {
+        if (ex.id === currentExamId) return false;
+        const n = String(ex.name || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase();
+        return n.includes('hemograma') && !MIXED_PANEL_NAME_RX.test(n);
+      });
+
+    if (hemoCatalogExam) {
+      const hemoRefs = resolveReferencesForPatient(
+        allReferences,
+        hemoCatalogExam.id,
+        species,
+        gender,
+        ageDays
+      );
+      const hemoText = buildReferenceSnapshotFromRefs(hemoRefs);
+      if (hemoText) {
+        const hemoLines = hemoText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !seenLines.has(l));
+        if (hemoLines.length > 0) {
+          hemoLines.forEach((l) => seenLines.add(l));
+          effective = effective ? `${effective}\n${hemoLines.join('\n')}` : hemoLines.join('\n');
+        }
+      }
+    }
+  }
+
+  if (!inputFields || inputFields.length <= 1) {
+    return effective || baseSnapshot;
+  }
+
   const appendedLines: string[] = [];
-  const existing = String(baseSnapshot || '').trim();
 
   for (const fld of inputFields) {
     const label = fld.field_label || fld.field_name;
     if (isDescriptiveReferenceField(fld.field_name, label)) continue;
 
-    const alreadyResolved = resolveSideBySideReference(fld.field_name, label, existing);
+    const alreadyResolved = resolveSideBySideReference(fld.field_name, label, effective);
     if (alreadyResolved !== '—') continue;
 
     const matchTerms = buildParameterMatchTerms(fld.field_name, label);
@@ -717,12 +778,16 @@ export function enrichReferenceSnapshotWithIndividualExams(
       : indivText;
     if (cleanIndiv && cleanIndiv !== '—') {
       const hasColon = /:/.test(cleanIndiv);
-      appendedLines.push(hasColon ? cleanIndiv : `${label}: ${cleanIndiv}`);
+      const line = hasColon ? cleanIndiv : `${label}: ${cleanIndiv}`;
+      if (!seenLines.has(line)) {
+        seenLines.add(line);
+        appendedLines.push(line);
+      }
     }
   }
 
-  if (appendedLines.length === 0) return baseSnapshot;
-  return existing ? `${existing}\n${appendedLines.join('\n')}` : appendedLines.join('\n');
+  if (appendedLines.length === 0) return effective || baseSnapshot;
+  return effective ? `${effective}\n${appendedLines.join('\n')}` : appendedLines.join('\n');
 }
 
 export function renderReportWithDynamicTags(
@@ -1204,19 +1269,48 @@ export function renderHemogramaResultHtml(
   const metodoEntry = findEntry(['metodo', 'metodologia']);
 
   const extraEntries = entries.filter(([k]) => !consumedKeys.has(k));
-  const extraRows = extraEntries
-    .map(([k, v]) => {
-      const fieldMeta = fields.find((f) => f.field_name === k);
-      const label = fieldMeta?.field_label || k;
-      const unit = fieldMeta?.unit || '';
-      return `<tr>
-        <td style="padding:2px 8px 2px 14px;width:36%;color:#0f172a;font-size:12px;">${escapeHtmlText(label)}</td>
-        <td style="padding:2px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(String(v))}</td>
-        <td style="padding:2px 8px;width:16%;color:#334155;font-size:11.5px;text-align:left;">${escapeHtmlText(unit)}</td>
-        <td style="padding:2px 8px;width:30%;font-size:12px;text-align:right;"></td>
-      </tr>`;
-    })
-    .join('');
+  const refText =
+    res.reference_snapshot ||
+    buildReferenceSnapshotFromRefs(res.matched_references) ||
+    res.matched_reference?.reference_text_content ||
+    '';
+
+  const extraTableHtml =
+    extraEntries.length > 0
+      ? `<div style="margin-top:12px;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+          <div style="padding:6px 10px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-size:11px;font-weight:700;color:#0b2240;text-transform:uppercase;letter-spacing:0.4px;">
+            Outros Parâmetros / Bioquímica
+          </div>
+          <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin:0;table-layout:fixed;">
+            <thead>
+              <tr style="background:#118a8a;text-align:left;color:#ffffff;font-size:10.5px;text-transform:uppercase;">
+                <th style="padding:6px 10px;width:36%;font-weight:700;border:1px solid #118a8a;">Parâmetro / Analito</th>
+                <th style="padding:6px 10px;width:26%;font-weight:700;border:1px solid #118a8a;">Resultado</th>
+                <th style="padding:6px 10px;width:38%;font-weight:700;border:1px solid #118a8a;">Valores de Referência</th>
+              </tr>
+            </thead>
+            <tbody>${extraEntries
+              .map(([k, v], idx) => {
+                const fieldMeta = fields.find((f) => f.field_name === k);
+                const rawLabel = fieldMeta?.field_label || k;
+                const label = escapeHtmlText(rawLabel);
+                const unit = fieldMeta?.unit ? ` ${escapeHtmlText(fieldMeta.unit)}` : '';
+                const sideRefHtml =
+                  formatReferenceLinesHtml(
+                    resolveSideBySideReference(k, rawLabel, refText, res.matched_references)
+                  ) || '—';
+                const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
+                const formattedVal = escapeHtmlText(String(v)).replace(/\r?\n/g, '<br/>');
+                return `<tr style="background:${rowBg};">
+                  <td style="padding:6px 10px;font-weight:600;color:#0f172a;border:1px solid #cbd5e1;vertical-align:top;">${label}</td>
+                  <td style="padding:6px 10px;font-weight:800;color:#0b2240;border:1px solid #cbd5e1;vertical-align:top;">${formattedVal}${unit}</td>
+                  <td style="padding:6px 10px;color:#334155;font-size:11px;line-height:1.45;border:1px solid #cbd5e1;vertical-align:top;">${sideRefHtml}</td>
+                </tr>`;
+              })
+              .join('')}</tbody>
+          </table>
+        </div>`
+      : '';
 
   const materialText = materialEntry?.value?.trim() || String(res.exam?.report_material || '').trim();
   const metodoText = metodoEntry?.value?.trim() || String(res.exam?.report_method || '').trim();
@@ -1266,11 +1360,7 @@ export function renderHemogramaResultHtml(
            </tr></tbody></table>`
         : ''
     }
-    ${
-      extraRows
-        ? `<table style="${hemoTableStyle}margin:6px 0;">${hemoColGroup}<tbody>${extraRows}</tbody></table>`
-        : ''
-    }
+    ${extraTableHtml}
     ${metadataFooterHtml}
   </div>`;
 }

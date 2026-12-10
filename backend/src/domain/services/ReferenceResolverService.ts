@@ -89,16 +89,73 @@ export class ReferenceResolverService {
     const examRefs = allReferences.filter((ref) => ref.exam_id === examId);
     const baseResolved = this.filterByPatientDemographics(examRefs, species, gender, ageDays);
 
-    const inputFields = examContext?.inputFields;
-    if (!Array.isArray(inputFields) || inputFields.length === 0) {
-      return baseResolved;
+    const inputFields = examContext?.inputFields || [];
+    const allExams = examContext?.allExams || [];
+    const examById = new Map(allExams.map((e) => [e.id, e]));
+    const currentExam = examById.get(examId);
+
+    const combined = [...baseResolved];
+    const seenIds = new Set(combined.map((r) => r.id));
+
+    // Herança automática de referências do [057] HEMOGRAMA COMPLETO em painéis compostos
+    // (ex.: [000] PAINEL CHECK UP 1 – Hemograma, ALT, FA, Creatinina, Ureia...)
+    const normCurrentCode = String(currentExam?.code || '').trim().toUpperCase();
+    const isPureHemograma =
+      normCurrentCode === '057' ||
+      normCurrentCode === '200' ||
+      normCurrentCode === 'HEMO-01' ||
+      examId === 'exam-hemograma';
+
+    const hasHemogramaFields = inputFields.some((f) => {
+      const k = String(f.field_name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      return (
+        k === 'eritrocitos' ||
+        k === 'hemacias' ||
+        k === 'hemoglobina' ||
+        k === 'hematocrito' ||
+        k === 'leucocitos_totais'
+      );
+    });
+    const nameIncludesHemograma = /hemograma/i.test(String(currentExam?.name || ''));
+
+    if (!isPureHemograma && (hasHemogramaFields || nameIncludesHemograma)) {
+      const hemoExam = allExams.find((e) => {
+        const c = String(e.code || '').trim().toUpperCase();
+        return c === '057' || c === 'HEMO-01' || e.id === 'exam-hemograma';
+      });
+      const hemoCandidateIds = new Set<string>(['exam-hemograma']);
+      if (hemoExam?.id) hemoCandidateIds.add(hemoExam.id);
+
+      const hemoRefs = allReferences.filter(
+        (ref) => ref.exam_id !== examId && hemoCandidateIds.has(ref.exam_id)
+      );
+      if (hemoRefs.length > 0) {
+        const matchedHemoRefs = this.filterByPatientDemographics(
+          hemoRefs,
+          species,
+          gender,
+          ageDays
+        );
+        for (const hRef of matchedHemoRefs) {
+          if (!seenIds.has(hRef.id)) {
+            seenIds.add(hRef.id);
+            combined.push(hRef);
+          }
+        }
+      }
     }
 
-    // Verifica se existem campos analíticos do perfil ainda não cobertos pelas refs diretas do exame
+    if (inputFields.length === 0) {
+      return combined;
+    }
+
+    // Verifica se existem campos analíticos do perfil ainda não cobertos pelas refs diretas/herdadas
     // e complementa com referências individuais compatíveis (mesma espécie/sexo/idade) cadastradas
     // em outros exames do catálogo (ex.: ALT/TGP e CREATININA individuais para o perfil [01CAT]).
-    const baseSnapshot = baseResolved.length > 0 ? this.buildReferenceSnapshotText(baseResolved) : '';
-    const examById = new Map((examContext?.allExams || []).map((e) => [e.id, e]));
+    const baseSnapshot = combined.length > 0 ? this.buildReferenceSnapshotText(combined) : '';
     const normalizedSpecies = (species || '').trim().toLowerCase();
     const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
 
@@ -115,11 +172,8 @@ export class ReferenceResolverService {
     });
 
     if (otherRefs.length === 0) {
-      return baseResolved;
+      return combined;
     }
-
-    const combined = [...baseResolved];
-    const seenIds = new Set(combined.map((r) => r.id));
 
     for (const field of inputFields) {
       const fName = field.field_name || '';
@@ -127,7 +181,7 @@ export class ReferenceResolverService {
       if (isDescriptiveOrObservationField(fName, fLabel)) continue;
 
       const alreadyCovered =
-        resolveSideBySideReference(fName, fLabel, baseSnapshot, baseResolved) !== '—';
+        resolveSideBySideReference(fName, fLabel, baseSnapshot, combined) !== '—';
       if (alreadyCovered) continue;
 
       const matchedIndividual = otherRefs.find((ref) => {
