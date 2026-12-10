@@ -43,6 +43,8 @@ export const createExamSchema = z.object({
   reference_template_id: z.string().nullable().optional(),
   default_report_html: z.string().nullable().optional(),
   report_mode: z.enum(['structured', 'rich_text', 'hybrid']).optional(),
+  report_material: z.string().nullable().optional(),
+  report_method: z.string().nullable().optional(),
   base_price: z.coerce.number().min(0).optional(),
   price: z.coerce.number().min(0).optional(),
   input_fields: z.array(examInputFieldSchema).optional(),

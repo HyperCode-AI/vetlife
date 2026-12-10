@@ -397,6 +397,11 @@ export class OrderAndRoutineUseCases {
         rawTemplates.reduce((acc, tpl) => acc + Math.max(1, Number(tpl.label_qty) || 1), 0)
       );
 
+      const examReportMaterial =
+        typeof exam.report_material === 'string' && exam.report_material.trim().length > 0
+          ? exam.report_material.trim()
+          : null;
+
       let labelIdx = 0;
       for (const tpl of rawTemplates) {
         const tplQty = Math.max(1, Number(tpl.label_qty) || 1);
@@ -417,7 +422,8 @@ export class OrderAndRoutineUseCases {
             exam_code: exam.code,
             exam_name: exam.name,
             section: exam.section,
-            material: specificTube,
+            material: examReportMaterial || specificTube,
+            report_material: examReportMaterial,
             tube_type: specificTube,
             label_index: labelIdx,
             total_labels_for_exam: totalExamLabels,

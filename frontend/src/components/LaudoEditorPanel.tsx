@@ -90,6 +90,35 @@ const HEMOGRAMA_DIFF_PAIRS: Array<{ pctKeys: string[]; absKeys: string[] }> = [
 
 const LEUCO_TOTAL_KEYS = ['leucocitos_totais', 'leucocitos', 'leucocitos_total'];
 
+const MATERIAL_SUGGESTIONS = [
+  'Soro',
+  'Sangue Total',
+  'Sangue Total (EDTA)',
+  'Plasma',
+  'Plasma (Citrato)',
+  'Urina',
+  'Fezes',
+  'Swab',
+  'Raspado de Pele',
+  'Fragmento em Formol 10%',
+  'Líquido Cavitário',
+];
+
+const METHOD_SUGGESTIONS = [
+  'Analisador Bioquímico Automático',
+  'Analisador hematológico automático e microscopia óptica',
+  'Coloração Panótico Rápido e microscopia óptica',
+  'Exame direto em microscopia óptica',
+  'Imunofluorescência',
+  'Imunocromatografia',
+  'Quimioluminescência',
+  'ELISA',
+  'PCR em Tempo Real',
+  'Cultura Microbiológica e Antibiograma',
+];
+
+const METADATA_FIELD_KEYS = new Set(['material', 'amostra', 'metodo', 'metodologia']);
+
 function normalizeKey(k: string): string {
   return String(k || '')
     .normalize('NFD')
@@ -150,7 +179,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
   const examCode = currentResultItem?.exam_code || currentExamMeta?.code || 'EXAME';
   const examName = currentResultItem?.exam_name || currentExamMeta?.name || 'Exame';
-  const isHemograma = isHemogramaExam(examCode, examName);
+  const isHemograma = isHemogramaExam(examCode, examName, Object.entries(dynamicValues || {}));
   const reportMode = currentExamMeta?.report_mode;
   const defaultReportHtml = (currentExamMeta?.default_report_html || '').trim();
 
@@ -221,8 +250,48 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
   const configuredFieldNames = new Set(dynamicFieldsToRender.map((f) => f.field_name));
   const extraDynamicKeys = Object.keys(dynamicValues).filter(
-    (k) => !k.startsWith('__') && !configuredFieldNames.has(k)
+    (k) =>
+      !k.startsWith('__') &&
+      !configuredFieldNames.has(k) &&
+      !METADATA_FIELD_KEYS.has(normalizeKey(k))
   );
+
+  // Material & Method metadata for this exam (override in dynamicValues -> default in exam -> empty)
+  const configuredMaterialField = dynamicFieldsToRender.find((f) =>
+    ['material', 'amostra'].includes(normalizeKey(f.field_name))
+  );
+  const configuredMethodField = dynamicFieldsToRender.find((f) =>
+    ['metodo', 'metodologia'].includes(normalizeKey(f.field_name))
+  );
+  const materialFieldKey = configuredMaterialField?.field_name || 'material';
+  const methodFieldKey = configuredMethodField?.field_name || 'metodo';
+
+  const hasMaterialOverride =
+    Object.prototype.hasOwnProperty.call(dynamicValues, materialFieldKey) &&
+    String(dynamicValues[materialFieldKey] ?? '').trim() !== '';
+  const hasMethodOverride =
+    Object.prototype.hasOwnProperty.call(dynamicValues, methodFieldKey) &&
+    String(dynamicValues[methodFieldKey] ?? '').trim() !== '';
+
+  const defaultExamMaterial = String(currentExamMeta?.report_material || '').trim();
+  const defaultExamMethod = String(currentExamMeta?.report_method || '').trim();
+
+  const displayedMaterial = hasMaterialOverride
+    ? String(dynamicValues[materialFieldKey] ?? '')
+    : defaultExamMaterial;
+  const displayedMethod = hasMethodOverride
+    ? String(dynamicValues[methodFieldKey] ?? '')
+    : defaultExamMethod;
+
+  const handleMetadataChange = (key: string, nextValue: string) => {
+    const next = { ...dynamicValues };
+    if (nextValue.trim() === '') {
+      delete next[key];
+    } else {
+      next[key] = nextValue;
+    }
+    onDynamicValuesChange(next);
+  };
 
   const handleAddCustomParam = () => {
     const name = customParamName.trim();
@@ -429,6 +498,80 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
           )}
         </div>
 
+        {/* METADADOS DO EXAME NO LAUDO: MATERIAL E MÉTODO (EDITÁVEL POR LAUDO) */}
+        <div className="p-3 rounded-2xl bg-[#f8fafc] border border-slate-200/80 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#5b6675]">
+              Material e Método deste Exame (Laudo)
+            </span>
+            {(hasMaterialOverride || hasMethodOverride) &&
+              (defaultExamMaterial || defaultExamMethod) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = { ...dynamicValues };
+                    delete next[materialFieldKey];
+                    delete next[methodFieldKey];
+                    onDynamicValuesChange(next);
+                  }}
+                  className="text-[10.5px] font-semibold text-[#0071e3] hover:underline cursor-pointer"
+                >
+                  Restaurar padrão do exame
+                </button>
+              )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center justify-between gap-1 mb-1">
+                <label className="block text-[11px] font-semibold text-[#5b6675]">Material</label>
+                {hasMaterialOverride ? (
+                  <span className="text-[9.5px] font-semibold text-[#0071e3]">Alterado neste laudo</span>
+                ) : defaultExamMaterial ? (
+                  <span className="text-[9.5px] text-[#707070]">Padrão do exame</span>
+                ) : null}
+              </div>
+              <input
+                type="text"
+                list="vetlife-laudo-material-options"
+                value={displayedMaterial}
+                onChange={(e) => handleMetadataChange(materialFieldKey, e.target.value)}
+                placeholder="Ex: Soro, Sangue Total, Urina..."
+                className="w-full h-9 px-3 rounded-xl bg-white border border-slate-200 focus:border-[#0071e3]/50 outline-none text-[12px] text-[#1d1d1f] transition"
+              />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center justify-between gap-1 mb-1">
+                <label className="block text-[11px] font-semibold text-[#5b6675]">
+                  Método / Metodologia
+                </label>
+                {hasMethodOverride ? (
+                  <span className="text-[9.5px] font-semibold text-[#0071e3]">Alterado neste laudo</span>
+                ) : defaultExamMethod ? (
+                  <span className="text-[9.5px] text-[#707070]">Padrão do exame</span>
+                ) : null}
+              </div>
+              <input
+                type="text"
+                list="vetlife-laudo-method-options"
+                value={displayedMethod}
+                onChange={(e) => handleMetadataChange(methodFieldKey, e.target.value)}
+                placeholder="Ex: Analisador Bioquímico Automático..."
+                className="w-full h-9 px-3 rounded-xl bg-white border border-slate-200 focus:border-[#0071e3]/50 outline-none text-[12px] text-[#1d1d1f] transition"
+              />
+            </div>
+          </div>
+          <datalist id="vetlife-laudo-material-options">
+            {MATERIAL_SUGGESTIONS.map((opt) => (
+              <option key={opt} value={opt} />
+            ))}
+          </datalist>
+          <datalist id="vetlife-laudo-method-options">
+            {METHOD_SUGGESTIONS.map((opt) => (
+              <option key={opt} value={opt} />
+            ))}
+          </datalist>
+        </div>
+
         {/* SEÇÃO 1: CAMPOS ESTRUTURADOS E DINÂMICOS (SUPORTADO EM TODOS OS EXAMES) */}
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -451,7 +594,13 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
           {dynamicFieldsToRender.length > 0 && (
             <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {dynamicFieldsToRender.map((fld) => {
+              {dynamicFieldsToRender
+                .filter(
+                  (fld) =>
+                    !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_name)) &&
+                    !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_label || ''))
+                )
+                .map((fld) => {
                 const val = dynamicValues[fld.field_name] ?? '';
                 const isWideField = fld.field_type === 'text' || fld.field_type === 'textarea';
                 const rawSideRef =

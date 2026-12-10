@@ -73,6 +73,8 @@ export class ExamUseCases {
     reference_template_id?: string | null;
     default_report_html?: string | null;
     report_mode?: Exam['report_mode'];
+    report_material?: string | null;
+    report_method?: string | null;
     base_price?: number;
     price?: number;
     input_fields?: Array<Partial<ExamInputField> & { field_name: string }>;
@@ -143,6 +145,14 @@ export class ExamUseCases {
       reference_template_id: input.reference_template_id || '',
       default_report_html: input.default_report_html ?? null,
       report_mode: input.report_mode || 'structured',
+      report_material:
+        input.report_material !== undefined
+          ? (input.report_material ? String(input.report_material).trim() : null)
+          : null,
+      report_method:
+        input.report_method !== undefined
+          ? (input.report_method ? String(input.report_method).trim() : null)
+          : null,
       base_price: resolvedPrice,
       price: resolvedPrice,
       input_fields: normalizedFields,

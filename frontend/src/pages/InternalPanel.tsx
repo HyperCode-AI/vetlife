@@ -79,6 +79,7 @@ import {
   downloadOrderPdf,
   downloadThermalLabelsPdf,
   generateOrderPdfBlob,
+  inferMaterialAndTube,
   printCollectionLabelsWindow,
   printFormattedReportWindow,
 } from '../utils/pdfGenerator';
@@ -280,6 +281,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     delivery_days: 1,
     delivery_time_label: '1 dia útil',
     tube_type: 'Tubo EDTA (Tampa Roxa)',
+    report_material: '',
+    report_method: '',
     label_qty: 1,
     label_templates: [
       { tube_type: 'Tubo EDTA (Tampa Roxa)', label_qty: 1 },
@@ -1180,12 +1183,25 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     const pad = compact ? 'px-2.5 py-1 text-[11px]' : 'px-2.5 py-1.5 text-[11px]';
     const iconSize = 'w-3 h-3';
 
+    const enrichLabelsWithExamMaterial = (lbls: CollectionLabel[]): CollectionLabel[] => {
+      const byCode = new Map(
+        exams.map((ex) => [String(ex.code || '').trim().toUpperCase(), ex])
+      );
+      return lbls.map((lbl) => {
+        if (lbl.report_material && lbl.report_material.trim()) return lbl;
+        const matched = byCode.get(String(lbl.exam_code || '').trim().toUpperCase());
+        return matched?.report_material
+          ? { ...lbl, report_material: matched.report_material }
+          : lbl;
+      });
+    };
+
     const labelsBtn = (
       <button
         type="button"
         onClick={async () => {
           const lbls = await api.getOrderLabels(ord);
-          setLabelsModal({ order: ord, labels: lbls });
+          setLabelsModal({ order: ord, labels: enrichLabelsWithExamMaterial(lbls) });
         }}
         className={`${pad} rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer`}
       >
@@ -1862,6 +1878,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       delivery_time_label:
         ex.delivery_time_label || (days === 1 ? '1 dia útil' : `${days} dias úteis`),
       tube_type: combinedTube,
+      report_material: ex.report_material || '',
+      report_method: ex.report_method || '',
       label_qty: totalLabels,
       label_templates: resolvedTemplates,
       base_price: Number(resolvedPrice) || 75,
@@ -1892,6 +1910,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       delivery_days: 1,
       delivery_time_label: '1 dia útil',
       tube_type: 'Tubo EDTA (Tampa Roxa)',
+      report_material: '',
+      report_method: '',
       label_qty: 1,
       label_templates: [{ tube_type: 'Tubo EDTA (Tampa Roxa)', label_qty: 1 }],
       base_price: 85,
@@ -1934,6 +1954,9 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     const combinedTube = finalTemplates.map((lt) => lt.tube_type).join(' + ');
     const totalLabelQty = finalTemplates.reduce((acc, lt) => acc + lt.label_qty, 0);
 
+    const cleanedReportMaterial = newExamForm.report_material.trim() || null;
+    const cleanedReportMethod = newExamForm.report_method.trim() || null;
+
     if (editingExamId) {
       const existing = exams.find((item) => item.id === editingExamId);
       await api.saveExam(
@@ -1946,7 +1969,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           delivery_days: days,
           delivery_time_label: label,
           tube_type: combinedTube,
-          material: combinedTube,
+          report_material: cleanedReportMaterial,
+          report_method: cleanedReportMethod,
           label_qty: totalLabelQty,
           label_templates: finalTemplates,
           base_price: priceValue,
@@ -1968,7 +1992,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         delivery_days: days,
         delivery_time_label: label,
         tube_type: combinedTube,
-        material: combinedTube,
+        report_material: cleanedReportMaterial,
+        report_method: cleanedReportMethod,
         label_qty: totalLabelQty,
         label_templates: finalTemplates,
         base_price: priceValue,
@@ -4897,9 +4922,14 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                   </div>
 
                   {/* Tubo / Material */}
-                  <div className="text-[11.5px] leading-snug line-clamp-2 break-words">
-                    <strong>Tubo:</strong> {lbl.tube_type}
-                  </div>
+                  {(() => {
+                    const { material, tube } = inferMaterialAndTube(lbl);
+                    return (
+                      <div className="text-[11.5px] leading-snug line-clamp-2 break-words">
+                        <strong>Material:</strong> {material} &nbsp;•&nbsp; <strong>Tubo:</strong> {tube}
+                      </div>
+                    );
+                  })()}
 
                   {/* Rodapé focado em: CÓDIGO | NOME/RESUMO DO EXAME (sem repetir protocolo) */}
                   <div className="border border-black px-2.5 py-1.5 bg-white">
@@ -5750,6 +5780,74 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                           </div>
                         </div>
                       )}
+                    </div>
+
+                    <div className="p-4 rounded-[20px] bg-[#f5f5f7] space-y-3 border border-[#e8e8ed]">
+                      <div>
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-[#1d1d1f]">
+                          Metadados do Laudo e Etiqueta (Opcional)
+                        </div>
+                        <p className="text-[11px] text-[#707070] mt-0.5">
+                          Define o Material (exibido no laudo e nas etiquetas térmicas) e o Método exibido no rodapé do exame. Deixe em branco para omitir.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[10.5px] font-semibold text-[#5b6675] mb-1">
+                            Material (Laudo / Etiqueta)
+                          </label>
+                          <input
+                            type="text"
+                            list="vetlife-exam-material-options"
+                            value={newExamForm.report_material}
+                            onChange={(e) =>
+                              setNewExamForm({ ...newExamForm, report_material: e.target.value })
+                            }
+                            placeholder="Ex: Soro, Sangue Total, Urina..."
+                            className="w-full px-3 py-2 rounded-xl bg-white text-[12px]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10.5px] font-semibold text-[#5b6675] mb-1">
+                            Método / Metodologia (Laudo)
+                          </label>
+                          <input
+                            type="text"
+                            list="vetlife-exam-method-options"
+                            value={newExamForm.report_method}
+                            onChange={(e) =>
+                              setNewExamForm({ ...newExamForm, report_method: e.target.value })
+                            }
+                            placeholder="Ex: Analisador Bioquímico Automático..."
+                            className="w-full px-3 py-2 rounded-xl bg-white text-[12px]"
+                          />
+                        </div>
+                      </div>
+                      <datalist id="vetlife-exam-material-options">
+                        <option value="Soro" />
+                        <option value="Sangue Total" />
+                        <option value="Sangue Total (EDTA)" />
+                        <option value="Plasma" />
+                        <option value="Plasma (Citrato)" />
+                        <option value="Urina" />
+                        <option value="Fezes" />
+                        <option value="Swab" />
+                        <option value="Raspado de Pele" />
+                        <option value="Fragmento em Formol 10%" />
+                        <option value="Líquido Cavitário" />
+                      </datalist>
+                      <datalist id="vetlife-exam-method-options">
+                        <option value="Analisador Bioquímico Automático" />
+                        <option value="Analisador hematológico automático e microscopia óptica" />
+                        <option value="Coloração Panótico Rápido e microscopia óptica" />
+                        <option value="Exame direto em microscopia óptica" />
+                        <option value="Imunofluorescência" />
+                        <option value="Imunocromatografia" />
+                        <option value="Quimioluminescência" />
+                        <option value="ELISA" />
+                        <option value="PCR em Tempo Real" />
+                        <option value="Cultura Microbiológica e Antibiograma" />
+                      </datalist>
                     </div>
 
                     <div className="p-4 rounded-[20px] bg-[#f5f5f7] space-y-3 border border-[#e8e8ed]">
@@ -6685,6 +6783,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                     '{{data_pedido}}',
                     '{{data_liberacao}}',
                     '{{exame}}',
+                    '{{material}}',
+                    '{{metodo}}',
                     '{{resultados}}',
                     '{{referencias}}',
                     '{{observacoes}}',

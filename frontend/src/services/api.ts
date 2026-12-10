@@ -954,18 +954,116 @@ export function formatBrInteger(val: number): string {
   return Math.round(val).toLocaleString('pt-BR');
 }
 
-export function isHemogramaExam(code?: string, name?: string): boolean {
+const HEMOGRAMA_CORE_KEYS = new Set([
+  'hemacias',
+  'hemacia',
+  'eritrocitos',
+  'eritrocito',
+  'eritrocitos_hemacias',
+  'hemoglobina',
+  'hb',
+  'hematocrito',
+  'hematocrito_vg',
+  'ht',
+  'vg',
+  'vcm',
+  'v_c_m',
+  'hcm',
+  'h_c_m',
+  'chcm',
+  'c_h_c_m',
+  'leucocitos_totais',
+  'leucocitos',
+  'leucocitos_total',
+  'bastonetes_pct',
+  'bastonetes_rel',
+  'segmentados_pct',
+  'segmentados_rel',
+]);
+
+const MIXED_PANEL_NAME_RX =
+  /\b(painel|check[\s-]?up|checkup|perfil|bioquimic\w*|alt|tgp|ast|tgo|creatinina|ureia|fosfatase|albumina|globulina|glicose|urina|colesterol|triglicerid\w*)\b/i;
+
+export function isHemogramaExam(
+  code?: string,
+  name?: string,
+  entries?: Array<[string, any]>
+): boolean {
   const normCode = String(code || '').trim().toUpperCase();
   const normName = String(name || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
-  return (
-    normCode === '057' ||
-    normCode === '200' ||
-    normCode === 'HEMO-01' ||
-    normName.includes('hemograma')
-  );
+
+  if (normCode === '057' || normCode === '200' || normCode === 'HEMO-01') {
+    return true;
+  }
+
+  if (!normName.includes('hemograma')) {
+    return false;
+  }
+
+  // Pure hemograma exam name (not a mixed check-up/biochemical panel)
+  if (!MIXED_PANEL_NAME_RX.test(normName)) {
+    return true;
+  }
+
+  // Mixed panel whose name mentions "hemograma": only use hemograma layout if actual erythrogram/leukogram values exist
+  if (Array.isArray(entries) && entries.length > 0) {
+    return entries.some(([k, v]) => {
+      if (v === undefined || v === null || String(v).trim() === '') return false;
+      return HEMOGRAMA_CORE_KEYS.has(normalizeFieldKey(k));
+    });
+  }
+
+  return false;
+}
+
+const MATERIAL_ENTRY_KEYS = new Set(['material', 'amostra']);
+const METHOD_ENTRY_KEYS = new Set(['metodo', 'metodologia']);
+
+export function resolveExamReportMetadata(res: ExamResultItem): {
+  material: string;
+  method: string;
+} {
+  const rawContent = res.dynamic_content || {};
+  const fields = res.input_fields || res.exam?.input_fields || [];
+
+  let overrideMaterial = '';
+  let overrideMethod = '';
+
+  for (const [k, v] of Object.entries(rawContent)) {
+    if (k.startsWith('__') || v === undefined || v === null) continue;
+    const strVal = String(v).trim();
+    if (!strVal) continue;
+    const nk = normalizeFieldKey(k);
+    const fieldMeta = fields.find((f) => f.field_name === k);
+    const nl = fieldMeta?.field_label ? normalizeFieldKey(fieldMeta.field_label) : '';
+    if (!overrideMaterial && (MATERIAL_ENTRY_KEYS.has(nk) || MATERIAL_ENTRY_KEYS.has(nl))) {
+      overrideMaterial = strVal;
+    } else if (!overrideMethod && (METHOD_ENTRY_KEYS.has(nk) || METHOD_ENTRY_KEYS.has(nl))) {
+      overrideMethod = strVal;
+    }
+  }
+
+  const examMaterial = String(res.exam?.report_material || '').trim();
+  const examMethod = String(res.exam?.report_method || '').trim();
+
+  return {
+    material: overrideMaterial || examMaterial,
+    method: overrideMethod || examMethod,
+  };
+}
+
+function renderMaterialMethodFooterHtml(material: string, method: string): string {
+  const cleanMat = String(material || '').trim();
+  const cleanMet = String(method || '').trim();
+  if (!cleanMat && !cleanMet) return '';
+
+  return `<div style="margin-top:8px;padding-top:6px;border-top:1px solid #e2e8f0;font-size:10.5px;color:#475569;line-height:1.45;">
+    ${cleanMat ? `<div><strong>Material:</strong> ${escapeHtmlText(cleanMat)}</div>` : ''}
+    ${cleanMet ? `<div><strong>Método:</strong> ${escapeHtmlText(cleanMet)}</div>` : ''}
+  </div>`;
 }
 
 function normalizeFieldKey(k: string): string {
@@ -1120,9 +1218,9 @@ export function renderHemogramaResultHtml(
     })
     .join('');
 
-  const materialText = materialEntry?.value?.trim() || 'Sangue Total';
-  const metodoText =
-    metodoEntry?.value?.trim() || 'Analisador hematológico automático e microscopia óptica';
+  const materialText = materialEntry?.value?.trim() || String(res.exam?.report_material || '').trim();
+  const metodoText = metodoEntry?.value?.trim() || String(res.exam?.report_method || '').trim();
+  const metadataFooterHtml = renderMaterialMethodFooterHtml(materialText, metodoText);
 
   return `<div style="margin-bottom:14px;padding:10px 14px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
     <div style="font-size:13.5px;font-weight:800;color:#0b2240;letter-spacing:0.4px;margin-bottom:8px;border-bottom:1.5px solid #0b2240;padding-bottom:4px;">${escapeHtmlText(examTitle)}</div>
@@ -1173,10 +1271,7 @@ export function renderHemogramaResultHtml(
         ? `<table style="${hemoTableStyle}margin:6px 0;">${hemoColGroup}<tbody>${extraRows}</tbody></table>`
         : ''
     }
-    <div style="margin-top:8px;padding-top:6px;border-top:1px solid #e2e8f0;font-size:10.5px;color:#475569;line-height:1.45;">
-      <div><strong>Material:</strong> ${escapeHtmlText(materialText)}</div>
-      <div><strong>Método:</strong> ${escapeHtmlText(metodoText)}</div>
-    </div>
+    ${metadataFooterHtml}
   </div>`;
 }
 
@@ -1188,11 +1283,27 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
   const examName = res.exam_name || res.exam?.name || '';
   const section = res.section || res.exam?.section || 'Geral';
 
-  if (entries.length > 0 && isHemogramaExam(examCode, examName)) {
+  if (entries.length > 0 && isHemogramaExam(examCode, examName, entries)) {
     return renderHemogramaResultHtml(res, entries);
   }
 
   const fields = res.input_fields || res.exam?.input_fields || [];
+  const { material: materialText, method: metodoText } = resolveExamReportMetadata(res);
+  const metadataFooterHtml = renderMaterialMethodFooterHtml(materialText, metodoText);
+
+  // Exclude material/metodo from analyte rows since they are rendered in the dedicated metadata footer
+  const analyteEntries = entries.filter(([k]) => {
+    const nk = normalizeFieldKey(k);
+    const fieldMeta = fields.find((f) => f.field_name === k);
+    const nl = fieldMeta?.field_label ? normalizeFieldKey(fieldMeta.field_label) : '';
+    return (
+      !MATERIAL_ENTRY_KEYS.has(nk) &&
+      !MATERIAL_ENTRY_KEYS.has(nl) &&
+      !METHOD_ENTRY_KEYS.has(nk) &&
+      !METHOD_ENTRY_KEYS.has(nl)
+    );
+  });
+
   const refText =
     res.reference_snapshot ||
     buildReferenceSnapshotFromRefs(res.matched_references) ||
@@ -1200,9 +1311,9 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
     'Referência padrão da espécie.';
 
   const rows =
-    entries.length === 0
+    analyteEntries.length === 0
       ? '<tr><td colspan="3" style="padding:8px 10px;color:#64748b;font-style:italic;border:1px solid #cbd5e1;">Parâmetros aguardando lançamento técnico</td></tr>'
-      : entries
+      : analyteEntries
           .map(([k, v], idx) => {
             const fieldMeta = fields.find((f) => f.field_name === k);
             const rawLabel = fieldMeta?.field_label || k;
@@ -1237,6 +1348,7 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
       </thead>
       <tbody>${rows}</tbody>
     </table>
+    ${metadataFooterHtml ? `<div style="padding:0 12px 8px 12px;">${metadataFooterHtml}</div>` : ''}
   </div>`;
 }
 
@@ -1376,7 +1488,7 @@ export function renderReportHtmlWithDynamicTags(
       const examCode = res.exam_code || res.exam?.code || 'EXAME';
       const examName = res.exam_name || res.exam?.name || '';
       const section = res.section || res.exam?.section || 'Geral';
-      const isHemograma = isHemogramaExam(examCode, examName);
+      const isHemograma = isHemogramaExam(examCode, examName, entries);
 
       if (sanitizedRichHtml) {
         const richReplacesStructured =
@@ -1473,6 +1585,10 @@ export function renderReportHtmlWithDynamicTags(
     sanitizedFooterRaw = `${signaturesHtml}${sanitizedFooterRaw}`;
   }
 
+  const firstResultMeta = order.results?.[0]
+    ? resolveExamReportMetadata(order.results[0])
+    : { material: '', method: '' };
+
   const replacements: Record<string, string> = {
     '{{logo}}': logoHtml,
     '{{paciente}}': escapeHtml(patient?.name || 'N/D'),
@@ -1491,6 +1607,8 @@ export function renderReportHtmlWithDynamicTags(
     '{{data_liberacao}}': escapeHtml(releaseDate),
     '{{exame}}': escapeHtml(firstExamName),
     '{{secao}}': escapeHtml(firstExamSection),
+    '{{material}}': escapeHtml(firstResultMeta.material),
+    '{{metodo}}': escapeHtml(firstResultMeta.method),
     '{{resultados}}': resultsHtml,
     '{{referencias}}': referencesHtml,
     '{{observacoes}}': observationsHtml,
@@ -1694,19 +1812,29 @@ function normalizeExam(ex: any): Exam {
   const joinedTubeType = rawTemplates.map((lt) => lt.tube_type).join(' + ');
   const totalLabelQty = rawTemplates.reduce((acc, lt) => acc + (Number(lt.label_qty) || 1), 0);
 
+  const resolvedReportMaterial =
+    typeof ex.report_material === 'string' && ex.report_material.trim()
+      ? ex.report_material.trim()
+      : null;
+  const resolvedReportMethod =
+    typeof ex.report_method === 'string' && ex.report_method.trim()
+      ? ex.report_method.trim()
+      : null;
+
   return {
     ...ex,
     delivery_days: days,
     delivery_time_label:
       ex.delivery_time_label || (days === 1 ? '1 dia útil' : `${days} dias úteis`),
-    tube_type: joinedTubeType || ex.tube_type || ex.material || 'Tubo EDTA (Tampa Roxa)',
-    material: joinedTubeType || ex.material || ex.tube_type || 'Tubo EDTA (Tampa Roxa)',
+    tube_type: joinedTubeType || ex.tube_type || 'Tubo EDTA (Tampa Roxa)',
+    report_material: resolvedReportMaterial,
+    report_method: resolvedReportMethod,
     label_qty: totalLabelQty || Number(ex.label_qty) || 1,
     label_templates: rawTemplates,
     base_price: resolvedPrice,
     price: resolvedPrice,
     default_report_html: ex.default_report_html ?? null,
-    report_mode: ex.report_mode ?? undefined,
+    report_mode: ex.report_mode ?? null,
   };
 }
 
@@ -2115,13 +2243,21 @@ export const api = {
     const totalLabelQty =
       normalizedTemplates.reduce((acc, lt) => acc + (Number(lt.label_qty) || 1), 0) || 1;
 
+    const normalizedReportMaterial =
+      typeof exam.report_material === 'string' ? exam.report_material.trim() || null : null;
+    const normalizedReportMethod =
+      typeof exam.report_method === 'string' ? exam.report_method.trim() || null : null;
+
     const payload: Partial<Exam> = {
       ...exam,
       code: (exam.code || 'EXM-NEW').toUpperCase(),
       delivery_days: days,
       delivery_time_label: label,
       tube_type: joinedTubeType,
-      material: joinedTubeType,
+      report_material: normalizedReportMaterial,
+      report_method: normalizedReportMethod,
+      default_report_html: exam.default_report_html ?? null,
+      report_mode: exam.report_mode ?? null,
       label_qty: totalLabelQty,
       label_templates: normalizedTemplates,
       base_price: resolvedPrice,
@@ -2521,10 +2657,25 @@ export const api = {
   async getOrderLabels(order: Order): Promise<CollectionLabel[]> {
     const remote = await request<any>(`/orders/${order.id}/labels`);
     const list = Array.isArray(remote) ? remote : remote?.labels || [];
-    return list.map((lbl: any) => ({
-      ...lbl,
-      barcode: lbl.barcode || lbl.barcode_value || '',
-    }));
+    const resultsByCode = new Map(
+      (order.results || []).map((r) => [
+        String(r.exam_code || r.exam?.code || '').trim().toUpperCase(),
+        r.exam,
+      ])
+    );
+    return list.map((lbl: any) => {
+      const matchedExam = resultsByCode.get(String(lbl.exam_code || '').trim().toUpperCase());
+      const reportMaterial =
+        (typeof lbl.report_material === 'string' && lbl.report_material.trim()) ||
+        (typeof lbl.material === 'string' && lbl.material.trim()) ||
+        (typeof matchedExam?.report_material === 'string' && matchedExam.report_material.trim()) ||
+        null;
+      return {
+        ...lbl,
+        barcode: lbl.barcode || lbl.barcode_value || '',
+        report_material: reportMaterial,
+      };
+    });
   },
 
   async saveExamResult(

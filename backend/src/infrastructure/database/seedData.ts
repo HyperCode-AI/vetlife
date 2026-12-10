@@ -320,6 +320,12 @@ export function createInitialSeedState(): SeedDatabaseState {
     const generatedFields = buildExamInputFieldsForCatalogItem(examId, item);
     examInputFields.push(...generatedFields);
 
+    const normalizedExamCode = String(item.code || '').trim().toUpperCase();
+    const isPureHemograma =
+      normalizedExamCode === '057' ||
+      normalizedExamCode === '200' ||
+      normalizedExamCode === 'HEMO-01';
+
     return {
       id: examId,
       code: item.code,
@@ -339,6 +345,10 @@ export function createInitialSeedState(): SeedDatabaseState {
       reference_template_id: isMicroOrParas ? 'tpl-micro-002' : 'tpl-default-001',
       default_report_html: templateConfig.default_report_html,
       report_mode: templateConfig.report_mode,
+      report_material: isPureHemograma ? 'Sangue Total' : null,
+      report_method: isPureHemograma
+        ? 'Analisador hematológico automático e microscopia óptica'
+        : null,
       base_price: Number(item.price),
       price: Number(item.price),
       active_price: Number(item.price),

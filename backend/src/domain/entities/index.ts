@@ -85,6 +85,8 @@ export interface Exam {
   reference_template_id: string | null;
   default_report_html?: string | null;
   report_mode?: ExamReportMode;
+  report_material?: string | null;
+  report_method?: string | null;
   base_price?: number;
   price?: number;
   active_price?: number;
@@ -258,6 +260,7 @@ export interface SampleLabel {
   exam_name: string;
   section: string;
   material?: string;
+  report_material?: string | null;
   tube_type: string;
   label_index: number;
   total_labels_for_exam: number;

@@ -4,6 +4,8 @@ import {
   buildHemogramaAlignedRows,
   decodeHtmlEntities,
   isHemogramaStructuredExam,
+  isMaterialOrMethodKey,
+  resolveExamReportMaterialAndMethod,
   resolveSideBySideReference,
   stripFormControlsToText,
 } from '../domain/services/ReportRendererService';
@@ -896,6 +898,7 @@ export function buildOrderPdfBuffer(
     for (const f of fields) {
       if (f?.field_name && Object.prototype.hasOwnProperty.call(rawDynamic, f.field_name)) {
         seenKeys.add(f.field_name);
+        if (isMaterialOrMethodKey(f.field_name)) continue;
         const val = rawDynamic[f.field_name];
         if (isNonEmpty(val)) {
           orderedEntries.push([f.field_name, val]);
@@ -905,6 +908,7 @@ export function buildOrderPdfBuffer(
     for (const [k, val] of Object.entries(rawDynamic)) {
       if (k === '__rich_report_html__') continue;
       if (seenKeys.has(k)) continue;
+      if (isMaterialOrMethodKey(k)) continue;
       if (isNonEmpty(val)) {
         orderedEntries.push([k, val]);
       }
@@ -1119,6 +1123,30 @@ export function buildOrderPdfBuffer(
         y = rowBottom;
       });
       y -= 10;
+    }
+
+    // Material e Método configuráveis do exame / override no laudo (ZERO hardcoded)
+    if (!rawRichHtml) {
+      const { material: resolvedMat, method: resolvedMeth } = resolveExamReportMaterialAndMethod(
+        res.exam,
+        rawDynamic
+      );
+      if (resolvedMat || resolvedMeth) {
+        const metaLines: string[] = [];
+        if (resolvedMat) {
+          metaLines.push(...wrapHelveticaText(`Material: ${resolvedMat}`, CONTENT_W - 12, 7.4, false));
+        }
+        if (resolvedMeth) {
+          metaLines.push(...wrapHelveticaText(`Método: ${resolvedMeth}`, CONTENT_W - 12, 7.4, false));
+        }
+        const metaStep = 10.2;
+        ensureSpace(metaLines.length * metaStep + 8);
+        for (const ml of metaLines) {
+          drawText(ml, M_LEFT + 4, y - 9, 7.4, false, TEXT_DARK);
+          y -= metaStep;
+        }
+        y -= 6;
+      }
     }
 
     // Reference Snapshot Section with '|' split onto separate lines (paginated cleanly)
@@ -1519,13 +1547,23 @@ export function getLocalPdfBuffer(pathname: string): Buffer | null {
 }
 
 /**
- * Extrai o material biológico a partir do campo material/tube_type de forma limpa.
+ * Resolve o material biológico da etiqueta térmica priorizando o report_material
+ * cadastrado pelo cliente no exame (sem sobrescrever com inferência fixa).
  */
 function inferMaterialAndTube(label: SampleLabel): { material: string; tube: string } {
-  const rawTube = (label.tube_type || label.material || 'Tubo Padrao').trim();
-  const rawMat = (label.material || '').trim();
-  const lower = `${rawMat} ${rawTube}`.toLowerCase();
+  const rawTube = (label.tube_type || label.material || 'Tubo Padrão').trim();
+  const explicitReportMat =
+    typeof label.report_material === 'string' ? label.report_material.trim() : '';
+  if (explicitReportMat) {
+    return { material: explicitReportMat, tube: rawTube };
+  }
 
+  const rawMat = (label.material || '').trim();
+  if (rawMat && rawMat.toLowerCase() !== rawTube.toLowerCase()) {
+    return { material: rawMat, tube: rawTube };
+  }
+
+  const lower = `${rawMat} ${rawTube}`.toLowerCase();
   let material = 'Amostra';
   if (lower.includes('soro') || lower.includes('amarelo') || lower.includes('vermelh')) {
     material = 'Soro';
@@ -1539,8 +1577,6 @@ function inferMaterialAndTube(label: SampleLabel): { material: string; tube: str
     material = 'Swab/Pele';
   } else if (lower.includes('biops') || lower.includes('histop') || lower.includes('citol')) {
     material = 'Tecido';
-  } else if (rawMat && rawMat !== rawTube) {
-    material = rawMat.slice(0, 14);
   }
 
   return { material, tube: rawTube };

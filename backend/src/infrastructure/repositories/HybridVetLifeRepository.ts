@@ -299,6 +299,14 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         : (seededByCode?.default_report_html ?? null);
     const resolvedReportMode =
       exam.report_mode || seededByCode?.report_mode || 'structured';
+    const resolvedReportMaterial =
+      exam.report_material !== undefined
+        ? (exam.report_material ? String(exam.report_material).trim() : null)
+        : (seededByCode?.report_material ?? null);
+    const resolvedReportMethod =
+      exam.report_method !== undefined
+        ? (exam.report_method ? String(exam.report_method).trim() : null)
+        : (seededByCode?.report_method ?? null);
 
     return {
       ...exam,
@@ -310,6 +318,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       label_templates: normalizedTemplates,
       default_report_html: resolvedDefaultHtml,
       report_mode: resolvedReportMode,
+      report_material: resolvedReportMaterial,
+      report_method: resolvedReportMethod,
       base_price: resolvedPrice,
       price: resolvedPrice,
       active_price: resolvedPrice,
@@ -446,6 +456,14 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         : Number(data.label_qty ?? 1);
 
     const defaultTemplate = await this.getDefaultReportTemplate();
+    const normalizedReportMaterial =
+      data.report_material !== undefined
+        ? (data.report_material ? String(data.report_material).trim() : null)
+        : null;
+    const normalizedReportMethod =
+      data.report_method !== undefined
+        ? (data.report_method ? String(data.report_method).trim() : null)
+        : null;
     const newExam: Exam = {
       id: randomUUID(),
       code: data.code.trim().toUpperCase(),
@@ -460,6 +478,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       preparation: data.preparation || 'Jejum de 6 a 8 horas.',
       label_qty: totalLabelQty,
       reference_template_id: data.reference_template_id || defaultTemplate.id,
+      default_report_html: data.default_report_html ?? null,
+      report_mode: data.report_mode || 'structured',
+      report_material: normalizedReportMaterial,
+      report_method: normalizedReportMethod,
       base_price: resolvedPrice,
       price: resolvedPrice,
       active_price: resolvedPrice,
@@ -468,20 +490,41 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
 
     const sb = getSupabaseClient();
     if (sb) {
-      const { data: inserted } = await sb
+      const baseInsertPayload = {
+        code: newExam.code,
+        name: newExam.name,
+        section: newExam.section,
+        delivery_days: newExam.delivery_days,
+        delivery_time_label: newExam.delivery_time_label,
+        tube_type: newExam.tube_type,
+        label_qty: newExam.label_qty,
+        reference_template_id: newExam.reference_template_id,
+      };
+      const extendedInsertPayload = {
+        ...baseInsertPayload,
+        default_report_html: newExam.default_report_html ?? null,
+        report_mode: newExam.report_mode || 'structured',
+        report_material: newExam.report_material ?? null,
+        report_method: newExam.report_method ?? null,
+      };
+      let { data: inserted, error: insertError } = await sb
         .from('exams')
-        .insert({
-          code: newExam.code,
-          name: newExam.name,
-          section: newExam.section,
-          delivery_days: newExam.delivery_days,
-          delivery_time_label: newExam.delivery_time_label,
-          tube_type: newExam.tube_type,
-          label_qty: newExam.label_qty,
-          reference_template_id: newExam.reference_template_id,
-        })
+        .insert(extendedInsertPayload)
         .select('*')
         .maybeSingle();
+      if (
+        insertError &&
+        (insertError.code === '42703' ||
+          insertError.code === 'PGRST204' ||
+          /column .* does not exist|could not find the .* column/i.test(insertError.message || ''))
+      ) {
+        const retry = await sb
+          .from('exams')
+          .insert(baseInsertPayload)
+          .select('*')
+          .maybeSingle();
+        inserted = retry.data;
+      }
       if (inserted) {
         newExam.id = inserted.id;
       }
@@ -570,13 +613,43 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         ...(data.reference_template_id !== undefined
           ? { reference_template_id: data.reference_template_id || null }
           : {}),
+        ...(data.default_report_html !== undefined
+          ? { default_report_html: data.default_report_html || null }
+          : {}),
+        ...(data.report_mode !== undefined ? { report_mode: data.report_mode || 'structured' } : {}),
+        ...(data.report_material !== undefined
+          ? { report_material: data.report_material ? String(data.report_material).trim() : null }
+          : {}),
+        ...(data.report_method !== undefined
+          ? { report_method: data.report_method ? String(data.report_method).trim() : null }
+          : {}),
       };
-      const { data: updatedRow, error } = await sb
+      let { data: updatedRow, error } = await sb
         .from('exams')
         .update(patch)
         .eq('id', existing.id)
         .select('*')
         .single();
+      if (
+        error &&
+        (error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          /column .* does not exist|could not find the .* column/i.test(error.message || ''))
+      ) {
+        const fallbackPatch = { ...patch };
+        delete fallbackPatch.report_material;
+        delete fallbackPatch.report_method;
+        delete fallbackPatch.default_report_html;
+        delete fallbackPatch.report_mode;
+        const retry = await sb
+          .from('exams')
+          .update(fallbackPatch)
+          .eq('id', existing.id)
+          .select('*')
+          .single();
+        updatedRow = retry.data;
+        error = retry.error;
+      }
       if (error) throw new Error(error.message);
 
       let savedTemplates: ExamLabelTemplate[] | undefined;
@@ -644,6 +717,20 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         data.reference_template_id !== undefined
           ? data.reference_template_id
           : current.reference_template_id,
+      default_report_html:
+        data.default_report_html !== undefined
+          ? (data.default_report_html || null)
+          : current.default_report_html,
+      report_mode:
+        data.report_mode !== undefined ? (data.report_mode || 'structured') : current.report_mode,
+      report_material:
+        data.report_material !== undefined
+          ? (data.report_material ? String(data.report_material).trim() : null)
+          : current.report_material,
+      report_method:
+        data.report_method !== undefined
+          ? (data.report_method ? String(data.report_method).trim() : null)
+          : current.report_method,
       base_price: nextPrice,
       price: nextPrice,
       active_price: nextPrice,

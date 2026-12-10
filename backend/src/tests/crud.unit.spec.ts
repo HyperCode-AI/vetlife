@@ -11,7 +11,9 @@ import { ReferenceResolverService } from '../domain/services/ReferenceResolverSe
 import {
   ReportRendererService,
   buildSignaturesBlockHtml,
+  isHemogramaStructuredExam,
   normalizePatientIdentificationOrder,
+  resolveExamReportMaterialAndMethod,
   resolveSideBySideReference,
 } from '../domain/services/ReportRendererService';
 import { HybridVetLifeRepository } from '../infrastructure/repositories/HybridVetLifeRepository';
@@ -1485,10 +1487,142 @@ async function runCrudUnitTests(): Promise<void> {
       );
     });
 
-    console.log('✅ [16/16] Unit Test: Acentuação portuguesa (WinAnsiEncoding/CP1252) & integridade xref no PDF');
+    console.log('✅ [16/17] Unit Test: Acentuação portuguesa (WinAnsiEncoding/CP1252) & integridade xref no PDF');
   }
 
-  console.log('\n🎉 TODOS OS 16 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 17. UNIT TEST: REPORT_MATERIAL / REPORT_METHOD EDITÁVEIS (LAUDOS + ETIQUETAS)
+  // =========================================================================
+  {
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+
+    // 17a. CRUD de report_material e report_method em Exam (criar, atualizar e limpar para null)
+    const createdPanel = await examUC.createExam({
+      code: '000VP',
+      name: 'PAINEL CHECK UP 1 000VP – HEMOGRAMA, ALT, FOSFATASE ALCALINA, CREATININA, UREIA, PROTEÍNA TOTAL, ALBUMINA E GLOBULINA',
+      section: 'Bioquímica Clínica',
+      delivery_days: 1,
+      tube_type: 'Tubo tampa amarela com gel separador',
+      report_material: 'Soro',
+      report_method: 'Analisador Bioquímico Automático',
+      price: 120,
+      input_fields: [
+        { field_name: 'alt_tgp', field_label: 'ALT/TGP', field_type: 'number', unit: 'U/L', is_required: true, display_order: 1 },
+        { field_name: 'creatinina', field_label: 'Creatinina', field_type: 'number', unit: 'mg/dL', is_required: true, display_order: 2 },
+      ],
+    });
+    assert.strictEqual(createdPanel.report_material, 'Soro');
+    assert.strictEqual(createdPanel.report_method, 'Analisador Bioquímico Automático');
+
+    // Não deve classificar painel bioquímico como Hemograma puro apenas pelo nome conter "HEMOGRAMA"
+    assert.strictEqual(
+      isHemogramaStructuredExam(createdPanel, { alt_tgp: '45', creatinina: '1,1' }),
+      false,
+      'Painel bioquímico com HEMOGRAMA no nome não deve cair no layout de Hemograma puro'
+    );
+
+    // 17b. Precedência: override do laudo -> cadastro do exame -> vazio (sem hardcoded)
+    assert.deepStrictEqual(
+      resolveExamReportMaterialAndMethod(createdPanel, { alt_tgp: '45' }),
+      { material: 'Soro', method: 'Analisador Bioquímico Automático' }
+    );
+    assert.deepStrictEqual(
+      resolveExamReportMaterialAndMethod(createdPanel, {
+        alt_tgp: '45',
+        material: 'Plasma Heparinizado',
+        metodo: 'Espectrofotometria Cinética',
+      }),
+      { material: 'Plasma Heparinizado', method: 'Espectrofotometria Cinética' }
+    );
+
+    // Renderização HTML + PDF com report_material e report_method do exame (sem duplicar na tabela)
+    const panelRes = {
+      id: 'res-panel-000vp',
+      order_id: baseOrder.id,
+      exam_id: createdPanel.id,
+      exam: createdPanel,
+      applied_price: 120,
+      dynamic_content: { alt_tgp: '45', creatinina: '1,1' },
+      reference_snapshot: 'ALT/TGP: 21 - 102 U/L | Creatinina: 0,5 - 1,5 mg/dL',
+      rich_report_html: null,
+      attachments: [],
+      pdf_url: null,
+      released_at: new Date().toISOString(),
+      released_by: 'usr-biomed-001',
+    };
+    const panelHtml = renderer.renderExamResultHtml({
+      template: { ...defaultTpl, body_template: `${defaultTpl.body_template}<!-- {{material}} | {{metodo}} -->` },
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: createdPanel,
+      result: panelRes,
+    });
+    assert.ok(panelHtml.includes('Material:</strong> Soro'), 'HTML deve exibir Material: Soro cadastrado no exame');
+    assert.ok(panelHtml.includes('Método:</strong> Analisador Bioquímico Automático'), 'HTML deve exibir Método cadastrado no exame');
+    assert.ok(!panelHtml.includes('Sangue Total'), 'Painel bioquímico não deve exibir Sangue Total hardcoded');
+    assert.ok(!panelHtml.includes('Analisador hematológico'), 'Painel bioquímico não deve exibir método hematológico hardcoded');
+
+    const panelPdfStr = buildOrderPdfBuffer({ ...baseOrder, results: [panelRes] }, panelRes.id).toString('latin1');
+    assert.ok(panelPdfStr.includes('Material: Soro'), 'PDF deve exibir Material: Soro cadastrado no exame');
+    assert.ok(
+      panelPdfStr.includes(encodePdfWinAnsiLiteral('Método: Analisador Bioquímico Automático')),
+      'PDF deve exibir Método cadastrado no exame com acentuação'
+    );
+    assert.ok(!panelPdfStr.includes('Sangue Total'), 'PDF de painel bioquímico não deve conter Sangue Total');
+
+    // 17c. Limpar report_material e report_method no exame não deve restaurar nenhum texto hardcoded
+    const clearedPanel = await examUC.updateExam(createdPanel.id, {
+      report_material: null,
+      report_method: null,
+    });
+    assert.strictEqual(clearedPanel.report_material, null);
+    assert.strictEqual(clearedPanel.report_method, null);
+
+    const clearedHtml = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: clearedPanel,
+      result: { ...panelRes, exam: clearedPanel },
+    });
+    assert.ok(!clearedHtml.includes('vetlife-exam-meta-footer'), 'Quando material e método estão vazios, não deve renderizar rodapé hardcoded');
+
+    // 17d. Etiquetas térmicas usam report_material cadastrado no exame
+    const labelWithReportMat = buildThermalLabelsPdfBuffer([
+      {
+        label_id: 'lbl-custom-mat',
+        protocol_code: 'VET-2026-0099',
+        barcode_value: 'VET20260099',
+        patient_name: 'Thor',
+        species: 'Canino',
+        tutor_name: 'Maria',
+        vet_name: 'Dr. Carlos',
+        exam_code: '000VP',
+        exam_name: 'PAINEL CHECK UP 1',
+        section: 'Bioquímica',
+        material: 'Tubo tampa roxa com EDTA',
+        report_material: 'Plasma Citrato',
+        tube_type: 'Tubo tampa roxa com EDTA',
+        label_index: 1,
+        total_labels_for_exam: 1,
+        created_at: new Date().toISOString(),
+      },
+    ]).toString('latin1');
+    assert.ok(
+      labelWithReportMat.includes('Material: Plasma Citrato'),
+      'Etiqueta térmica deve priorizar report_material cadastrado no exame sem sobrescrever por inferência de tubo'
+    );
+
+    await examUC.deleteExam(createdPanel.id);
+    console.log('✅ [17/17] Unit Test: report_material/report_method editáveis (CRUD, precedência, HTML, PDF e Etiquetas)');
+  }
+
+  console.log('\n🎉 TODOS OS 17 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

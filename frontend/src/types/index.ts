@@ -49,6 +49,8 @@ export interface Exam {
   delivery_time_label?: string;
   tube_type: string;
   material?: string;
+  report_material?: string | null;
+  report_method?: string | null;
   label_qty: number;
   label_templates?: ExamLabelTemplate[];
   reference_template_id?: string;
@@ -56,7 +58,7 @@ export interface Exam {
   price?: number;
   input_fields?: ExamInputField[];
   default_report_html?: string | null;
-  report_mode?: 'structured' | 'rich_text' | 'hybrid';
+  report_mode?: 'structured' | 'rich_text' | 'hybrid' | null;
   created_at?: string;
 }
 
@@ -209,6 +211,8 @@ export interface CollectionLabel {
   exam_name: string;
   section: string;
   tube_type: string;
+  report_material?: string | null;
+  material?: string | null;
   label_index: number;
   total_labels_for_exam: number;
   created_at: string;

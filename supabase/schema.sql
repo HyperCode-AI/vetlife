@@ -49,11 +49,15 @@ CREATE TABLE IF NOT EXISTS public.exams (
     reference_template_id UUID REFERENCES public.report_templates(id) ON DELETE SET NULL,
     default_report_html TEXT DEFAULT NULL,
     report_mode VARCHAR(30) DEFAULT 'structured' CHECK (report_mode IN ('structured', 'rich_text', 'hybrid')),
+    report_material TEXT DEFAULT NULL,
+    report_method TEXT DEFAULT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS default_report_html TEXT DEFAULT NULL;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS report_mode VARCHAR(30) DEFAULT 'structured';
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS report_material TEXT DEFAULT NULL;
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS report_method TEXT DEFAULT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_exams_code ON public.exams(code);
 CREATE INDEX IF NOT EXISTS idx_exams_section ON public.exams(section);

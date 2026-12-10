@@ -607,22 +607,90 @@ const HEMOGRAMA_DIFF_PAIRS: Array<{ relKey: string; absKey: string; label: strin
   { relKey: 'basofilos_rel', absKey: 'basofilos_abs', label: 'Basófilos' },
 ];
 
+const MATERIAL_DYNAMIC_KEYS = new Set(['material', 'amostra', 'material_analisado']);
+const METHOD_DYNAMIC_KEYS = new Set(['metodo', 'metodologia']);
+
+export function isMaterialOrMethodKey(key: string): boolean {
+  const norm = normalizeParameterKey(key).replace(/\s+/g, '_');
+  return MATERIAL_DYNAMIC_KEYS.has(norm) || METHOD_DYNAMIC_KEYS.has(norm);
+}
+
+/**
+ * Precedência única para Material e Método do laudo (ZERO hardcoded):
+ * 1. Override pontual no resultado (`dynamic_content.material`/`amostra` e `metodo`/`metodologia`),
+ * 2. Cadastro do exame (`exam.report_material` e `exam.report_method`),
+ * 3. Vazio (não renderiza linha quando ausente).
+ */
+export function resolveExamReportMaterialAndMethod(
+  exam: Pick<Exam, 'report_material' | 'report_method'> | undefined,
+  dynamicContent: Record<string, unknown> | undefined
+): { material: string; method: string } {
+  let overrideMaterial = '';
+  let overrideMethod = '';
+
+  for (const [k, rawVal] of Object.entries(dynamicContent || {})) {
+    if (rawVal === undefined || rawVal === null) continue;
+    const strVal = String(rawVal).trim();
+    if (!strVal) continue;
+    const norm = normalizeParameterKey(k).replace(/\s+/g, '_');
+    if (!overrideMaterial && MATERIAL_DYNAMIC_KEYS.has(norm)) {
+      overrideMaterial = strVal;
+    } else if (!overrideMethod && METHOD_DYNAMIC_KEYS.has(norm)) {
+      overrideMethod = strVal;
+    }
+  }
+
+  const examMaterial =
+    typeof exam?.report_material === 'string' ? exam.report_material.trim() : '';
+  const examMethod =
+    typeof exam?.report_method === 'string' ? exam.report_method.trim() : '';
+
+  return {
+    material: overrideMaterial || examMaterial,
+    method: overrideMethod || examMethod,
+  };
+}
+
 export function isHemogramaStructuredExam(
   exam: Pick<Exam, 'name' | 'code' | 'input_fields'> | undefined,
   dynamicContent: Record<string, unknown>
 ): boolean {
-  const keys = new Set<string>([
-    ...Object.keys(dynamicContent || {}).filter((k) => k !== '__rich_report_html__'),
-    ...(exam?.input_fields || []).map((f) => f.field_name),
-  ]);
-  const hasEritro = keys.has('eritrocitos') || keys.has('hemoglobina') || keys.has('hematocrito');
-  const hasLeucoDiff =
-    keys.has('bastonetes_rel') ||
-    keys.has('segmentados_rel') ||
-    keys.has('linfocitos_rel') ||
-    keys.has('leucocitos_totais');
-  const nameLooksHemo = /hemograma/i.test(String(exam?.name || ''));
-  return (hasEritro && hasLeucoDiff) || (nameLooksHemo && hasEritro);
+  const filledKeys = new Set<string>(
+    Object.entries(dynamicContent || {})
+      .filter(([k, v]) => k !== '__rich_report_html__' && v !== undefined && v !== null && String(v).trim() !== '')
+      .map(([k]) => k)
+  );
+  const hasFilledEritro =
+    filledKeys.has('eritrocitos') ||
+    filledKeys.has('hemoglobina') ||
+    filledKeys.has('hematocrito');
+  const hasFilledLeuco =
+    filledKeys.has('bastonetes_rel') ||
+    filledKeys.has('segmentados_rel') ||
+    filledKeys.has('linfocitos_rel') ||
+    filledKeys.has('leucocitos_totais');
+  const hasBiochemKeys =
+    filledKeys.has('alt_tgp') ||
+    filledKeys.has('fosfatase_alcalina') ||
+    filledKeys.has('creatinina') ||
+    filledKeys.has('ureia') ||
+    filledKeys.has('ast_tgo') ||
+    filledKeys.has('ggt') ||
+    filledKeys.has('glicose') ||
+    filledKeys.has('colesterol');
+
+  // Nunca classificar painel bioquímico/check-up como Hemograma puro apenas pelo nome
+  if (hasBiochemKeys && !hasFilledEritro) {
+    return false;
+  }
+
+  if (hasFilledEritro && hasFilledLeuco) {
+    return true;
+  }
+
+  const normCode = String(exam?.code || '').trim().toUpperCase();
+  const isPureHemoCode = normCode === '057' || normCode === '200' || normCode === 'HEMO-01';
+  return isPureHemoCode && hasFilledEritro;
 }
 
 /**
@@ -642,6 +710,11 @@ export function buildHemogramaAlignedRows(params: {
     v !== undefined && v !== null && String(v).trim() !== '';
 
   const consumed = new Set<string>(['__rich_report_html__']);
+  for (const k of Object.keys(dynamicContent || {})) {
+    if (isMaterialOrMethodKey(k)) {
+      consumed.add(k);
+    }
+  }
   const rows: HemogramaAlignedRow[] = [];
 
   const getFieldValue = (key: string): string | null => {
@@ -904,6 +977,26 @@ export class ReportRendererService {
 
     let resultadosContent: string;
 
+    const { material: resolvedMaterial, method: resolvedMethod } =
+      resolveExamReportMaterialAndMethod(exam, result.dynamic_content);
+
+    const materialMethodFooterHtml =
+      resolvedMaterial || resolvedMethod
+        ? `<div class="vetlife-exam-meta-footer" style="margin-top:8px;font-size:11px;color:#334155;line-height:1.45;">${
+            resolvedMaterial
+              ? `<div><strong style="color:#0b2240;">Material:</strong> ${escapeHtml(
+                  decodeHtmlEntities(resolvedMaterial)
+                )}</div>`
+              : ''
+          }${
+            resolvedMethod
+              ? `<div><strong style="color:#0b2240;">Método:</strong> ${escapeHtml(
+                  decodeHtmlEntities(resolvedMethod)
+                )}</div>`
+              : ''
+          }</div>`
+        : '';
+
     if (rawRichHtml) {
       resultadosContent = `<div class="vetlife-rich-report" style="margin-top:12px;margin-bottom:14px;font-size:12px;line-height:1.55;color:#0b2240;">${sanitizeReportHtmlFragment(
         rawRichHtml
@@ -952,9 +1045,10 @@ export class ReportRendererService {
         </tr>
       </thead>
       <tbody>${hemoRowsHtml}</tbody>
-    </table></div>`;
+    </table>${materialMethodFooterHtml}</div>`;
     } else {
-      const resultsRows = visibleEntries
+      const analyteEntries = visibleEntries.filter(([key]) => !isMaterialOrMethodKey(key));
+      const resultsRows = analyteEntries
         .map(([key, value], idx) => {
           const fieldDef = exam.input_fields?.find((f) => f.field_name === key);
           const label = escapeHtml(decodeHtmlEntities(fieldDef?.field_label || key));
@@ -986,7 +1080,7 @@ export class ReportRendererService {
         </tr>
       </thead>
       <tbody>${resultsRows || '<tr><td colspan="3" style="padding:8px 10px;border:1px solid #cbd5e1;color:#334155;">Em processamento laboratorial</td></tr>'}</tbody>
-    </table></div>`;
+    </table>${materialMethodFooterHtml}</div>`;
     }
 
     const releaseDateFormatted = result.released_at
@@ -1017,6 +1111,8 @@ export class ReportRendererService {
       '{{observacoes}}': escapeHtml(
         decodeHtmlEntities(order.notes || 'Sem observações clínicas adicionais.')
       ),
+      '{{material}}': escapeHtml(decodeHtmlEntities(resolvedMaterial)),
+      '{{metodo}}': escapeHtml(decodeHtmlEntities(resolvedMethod)),
       '{{assinaturas}}': signaturesHtml,
     };
 

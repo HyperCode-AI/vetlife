@@ -740,8 +740,16 @@ function wrapPdfText(input: string, maxChars: number): string[] {
   return out;
 }
 
-function inferMaterialAndTube(lbl: CollectionLabel): { material: string; tube: string } {
+export function inferMaterialAndTube(lbl: CollectionLabel): { material: string; tube: string } {
   const rawTube = (lbl.tube_type || 'Tubo Padrao').trim();
+  const explicitMaterial =
+    (typeof lbl.report_material === 'string' && lbl.report_material.trim()) ||
+    (typeof lbl.material === 'string' && lbl.material.trim()) ||
+    '';
+  if (explicitMaterial) {
+    return { material: explicitMaterial, tube: rawTube };
+  }
+
   const lower = rawTube.toLowerCase();
   let material = 'Amostra';
   if (lower.includes('soro') || lower.includes('amarelo') || lower.includes('vermelh')) {
