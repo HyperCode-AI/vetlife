@@ -1127,14 +1127,25 @@ export class VetLifeController {
           const order = await this.repo.findOrderByProtocolCode(protocolCode);
           if (order) {
             let singleResultId: string | undefined;
+            let matchedResult: NonNullable<typeof order.results>[number] | undefined;
             if (fileSlug.toLowerCase().startsWith('exame-')) {
-              const matchedRes = (order.results || []).find((r) =>
+              matchedResult = (order.results || []).find((r) =>
                 fileSlug.endsWith(r.id)
               );
-              singleResultId = matchedRes?.id;
+              singleResultId = matchedResult?.id;
+            }
+            let resolvedTemplate = order.template || null;
+            if (matchedResult?.exam?.reference_template_id) {
+              const linkedTpl = await this.repo
+                .findReportTemplateById(matchedResult.exam.reference_template_id)
+                .catch(() => null);
+              if (linkedTpl) resolvedTemplate = linkedTpl;
+            }
+            if (!resolvedTemplate) {
+              resolvedTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
             }
             const activeSignatures = await this.repo.listSignatures(true);
-            buffer = buildOrderPdfBuffer(order, singleResultId, activeSignatures);
+            buffer = buildOrderPdfBuffer(order, singleResultId, activeSignatures, resolvedTemplate);
           }
         } catch {
           // segue para 404 abaixo se não localizado

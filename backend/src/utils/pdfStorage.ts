@@ -1,5 +1,5 @@
 import zlib from 'zlib';
-import { Invoice, Order, SampleLabel, Signature } from '../domain/entities';
+import { Invoice, Order, ReportTemplate, SampleLabel, Signature } from '../domain/entities';
 import {
   buildHemogramaAndExtraSections,
   decodeHtmlEntities,
@@ -579,15 +579,280 @@ function formatOrderDateTimeBr(iso?: string | null): string {
   return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
 }
 
+export interface PdfHeaderFooterConfig {
+  labTitle: string;
+  labSubtitle: string;
+  labTagline: string;
+  headerRightLines: Array<{ text: string; style: 'dark' | 'teal' | 'navy' | 'muted' }>;
+  footerCols: [
+    { heading: string; lines: string[] },
+    { heading: string; lines: string[] },
+    { heading: string; lines: string[] },
+  ];
+  footerDisclaimer: string;
+  footerBrandPrefix: string;
+}
+
+function extractBalancedSlotHtml(html: string, slotName: string): string | null {
+  if (!html) return null;
+  const openRe = new RegExp(
+    `<([a-z][a-z0-9]*)\\b[^>]*\\bdata-slot\\s*=\\s*(?:"${slotName}"|'${slotName}')[^>]*>`,
+    'i'
+  );
+  const m = openRe.exec(html);
+  if (!m || m.index === undefined) return null;
+  const tagName = m[1].toLowerCase();
+  const contentStart = m.index + m[0].length;
+  const tagRe = new RegExp(`<(\\/?)${tagName}\\b[^>]*>`, 'gi');
+  tagRe.lastIndex = contentStart;
+  let depth = 1;
+  let tm: RegExpExecArray | null;
+  while ((tm = tagRe.exec(html)) !== null) {
+    if (tm[1] === '/') {
+      depth--;
+      if (depth === 0) {
+        return html.slice(contentStart, tm.index);
+      }
+    } else if (!tm[0].endsWith('/>')) {
+      depth++;
+    }
+  }
+  return null;
+}
+
+function htmlFragmentToCleanLines(fragment: string): string[] {
+  const withoutControls = stripFormControlsToText(String(fragment || ''));
+  const withBreaks = withoutControls
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(div|p|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(withBreaks)
+    .split(/\r?\n/)
+    .map((line) => toPlainPdfText(line))
+    .filter((line) => line.length > 0 && !/^\{\{assinaturas\}\}$/i.test(line));
+}
+
+function applyTemplateInlineTags(
+  text: string,
+  vars: { protocolCode: string; releaseStr: string; orderDateStr: string }
+): string {
+  return String(text || '')
+    .split('{{protocolo}}').join(vars.protocolCode)
+    .split('{{data}}').join(vars.releaseStr)
+    .split('{{data_liberacao}}').join(vars.releaseStr)
+    .split('{{data_pedido}}').join(vars.orderDateStr)
+    .replace(/\{\{[a-z0-9_]+\}\}/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extrai cabeçalho e rodapé editáveis de um ReportTemplate (via `data-slot`
+ * com fallback inteligente para HTML livre editado pelo cliente), preservando
+ * integralmente o layout visual aprovado do PDF oficial VetLife.
+ */
+export function extractPdfHeaderFooterFromTemplate(
+  template?: ReportTemplate | null,
+  vars: { protocolCode: string; releaseStr: string; orderDateStr: string } = {
+    protocolCode: 'VET-2026',
+    releaseStr: '',
+    orderDateStr: '',
+  }
+): PdfHeaderFooterConfig {
+  const defaults: PdfHeaderFooterConfig = {
+    labTitle: 'VETLIFE',
+    labSubtitle: 'DIAGNÓSTICOS VETERINÁRIOS',
+    labTagline: 'Laboratório Clínico Veterinário',
+    headerRightLines: [
+      {
+        text: 'R. La Salles, 424 - Mocoquinha, São Sebastião do Paraíso - MG',
+        style: 'dark',
+      },
+      {
+        text: 'WhatsApp: (35) 98458-1997 | vetlifelab.com.br',
+        style: 'teal',
+      },
+      {
+        text: `Protocolo: ${vars.protocolCode} | Emissão: ${vars.releaseStr}`,
+        style: 'navy',
+      },
+    ],
+    footerCols: [
+      {
+        heading: 'ENDEREÇO',
+        lines: ['R. La Salles, 424 - Mocoquinha', 'São Sebastião do Paraíso - MG, 37950-000'],
+      },
+      {
+        heading: 'CONTATO',
+        lines: ['Recepção / Técnico: (35) 98458-1997', 'Financeiro: (35) 98445-1372 | vetlifelab.com.br'],
+      },
+      {
+        heading: 'HORÁRIOS',
+        lines: ['Seg a Sex: 09:00 - 17:00 | Sáb: 09:00 - 11:00', 'Plantões 24h | Consulta de laudos online 24h'],
+      },
+    ],
+    footerDisclaimer:
+      'Este laudo possui caráter técnico-laboratorial e deve ser interpretado exclusivamente por Médico Veterinário. Documento validado eletronicamente.',
+    footerBrandPrefix: 'VetLife Diagnósticos Veterinários',
+  };
+
+  if (!template) {
+    return defaults;
+  }
+
+  const headerHtml = String(template.header_html || '');
+  const footerHtml = String(template.footer_html || '');
+
+  // 1. Left header slots (lab-title, lab-subtitle, lab-tagline)
+  const titleSlot = extractBalancedSlotHtml(headerHtml, 'lab-title');
+  const subtitleSlot = extractBalancedSlotHtml(headerHtml, 'lab-subtitle');
+  const taglineSlot = extractBalancedSlotHtml(headerHtml, 'lab-tagline');
+
+  const labTitle = titleSlot
+    ? applyTemplateInlineTags(htmlFragmentToCleanLines(titleSlot).join(' '), vars) || defaults.labTitle
+    : defaults.labTitle;
+  const labSubtitle = subtitleSlot
+    ? applyTemplateInlineTags(htmlFragmentToCleanLines(subtitleSlot).join(' '), vars) || defaults.labSubtitle
+    : defaults.labSubtitle;
+  const labTagline = taglineSlot !== null
+    ? applyTemplateInlineTags(htmlFragmentToCleanLines(taglineSlot).join(' '), vars)
+    : defaults.labTagline;
+
+  // 2. Right header lines (supports data-slot="header-right-*" + any extra custom lines added inside the right <td>)
+  let headerRightLines = defaults.headerRightLines;
+  const rightTdMatch = headerHtml.match(
+    /<td\b[^>]*>(?:(?!<\/td>)[\s\S])*?data-slot\s*=\s*["']header-(?:right-1|right-2|meta)["'](?:(?!<\/td>)[\s\S])*?<\/td>/i
+  );
+
+  if (rightTdMatch) {
+    const rawLines = htmlFragmentToCleanLines(rightTdMatch[0])
+      .map((l) => applyTemplateInlineTags(l, vars))
+      .filter(Boolean);
+    if (rawLines.length > 0) {
+      headerRightLines = rawLines.slice(0, 5).map((text, idx) => {
+        if (/protocolo\s*:/i.test(text) || idx === rawLines.length - 1) {
+          return { text, style: 'navy' as const };
+        }
+        if (/whatsapp|vetlifelab\.com|https?:\/\//i.test(text) || idx === 1) {
+          return { text, style: 'teal' as const };
+        }
+        if (idx === 0) {
+          return { text, style: 'dark' as const };
+        }
+        return { text, style: 'muted' as const };
+      });
+    }
+  } else {
+    const r1 = extractBalancedSlotHtml(headerHtml, 'header-right-1');
+    const r2 = extractBalancedSlotHtml(headerHtml, 'header-right-2');
+    const r3 = extractBalancedSlotHtml(headerHtml, 'header-right-3');
+    const rMeta = extractBalancedSlotHtml(headerHtml, 'header-meta');
+    if (r1 !== null || r2 !== null || r3 !== null || rMeta !== null) {
+      const collected: PdfHeaderFooterConfig['headerRightLines'] = [];
+      if (r1) {
+        const t = applyTemplateInlineTags(htmlFragmentToCleanLines(r1).join(' '), vars);
+        if (t) collected.push({ text: t, style: 'dark' });
+      }
+      if (r2) {
+        const t = applyTemplateInlineTags(htmlFragmentToCleanLines(r2).join(' '), vars);
+        if (t) collected.push({ text: t, style: 'teal' });
+      }
+      if (r3) {
+        const t = applyTemplateInlineTags(htmlFragmentToCleanLines(r3).join(' '), vars);
+        if (t) collected.push({ text: t, style: 'muted' });
+      }
+      if (rMeta) {
+        const t = applyTemplateInlineTags(htmlFragmentToCleanLines(rMeta).join(' '), vars);
+        if (t) collected.push({ text: t, style: 'navy' });
+      }
+      if (collected.length > 0) {
+        headerRightLines = collected;
+      }
+    }
+  }
+
+  // 3. Footer 3 columns (footer-col-1, footer-col-2, footer-col-3) + fallback to 3-cell <table>
+  const footerCols: PdfHeaderFooterConfig['footerCols'] = [
+    { ...defaults.footerCols[0], lines: [...defaults.footerCols[0].lines] },
+    { ...defaults.footerCols[1], lines: [...defaults.footerCols[1].lines] },
+    { ...defaults.footerCols[2], lines: [...defaults.footerCols[2].lines] },
+  ];
+
+  let foundAnyFooterColSlot = false;
+  for (let c = 0; c < 3; c++) {
+    const slotHtml = extractBalancedSlotHtml(footerHtml, `footer-col-${c + 1}`);
+    if (slotHtml !== null) {
+      foundAnyFooterColSlot = true;
+      const colLines = htmlFragmentToCleanLines(slotHtml)
+        .map((l) => applyTemplateInlineTags(l, vars))
+        .filter(Boolean);
+      if (colLines.length > 0) {
+        footerCols[c] = {
+          heading: colLines[0],
+          lines: colLines.slice(1, 3),
+        };
+      }
+    }
+  }
+
+  if (!foundAnyFooterColSlot && footerHtml) {
+    const tableMatches = footerHtml.match(/<table\b[^>]*>[\s\S]*?<\/table>/gi) || [];
+    for (const tbl of tableMatches) {
+      const tds = tbl.match(/<td\b[^>]*>[\s\S]*?<\/td>/gi) || [];
+      if (tds.length === 3) {
+        for (let c = 0; c < 3; c++) {
+          const colLines = htmlFragmentToCleanLines(tds[c])
+            .map((l) => applyTemplateInlineTags(l, vars))
+            .filter(Boolean);
+          if (colLines.length > 0) {
+            footerCols[c] = {
+              heading: colLines[0],
+              lines: colLines.slice(1, 3),
+            };
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  // 4. Footer disclaimer
+  const disclaimerSlot = extractBalancedSlotHtml(footerHtml, 'footer-disclaimer');
+  let footerDisclaimer = defaults.footerDisclaimer;
+  if (disclaimerSlot !== null) {
+    const txt = applyTemplateInlineTags(htmlFragmentToCleanLines(disclaimerSlot).join(' '), vars);
+    if (txt) {
+      footerDisclaimer = txt;
+    }
+  }
+
+  const footerBrandPrefix =
+    labTitle.toUpperCase() === 'VETLIFE' && labSubtitle.toUpperCase() === 'DIAGNÓSTICOS VETERINÁRIOS'
+      ? defaults.footerBrandPrefix
+      : `${labTitle} ${labSubtitle}`.trim();
+
+  return {
+    labTitle,
+    labSubtitle,
+    labTagline,
+    headerRightLines,
+    footerCols,
+    footerDisclaimer,
+    footerBrandPrefix,
+  };
+}
+
 /**
  * Gera um documento PDF 1.4 valido (binario) com identidade visual VetLife
  * (Navy #0b2240 + Teal #118a8a + Soft Tint #f0f8f8, Helvetica/Helvetica-Bold)
+ * alimentado pelos textos editáveis do ReportTemplate cadastrado no banco,
  * para um exame especifico (singleResultId) ou concatenando todos os exames do atendimento.
  */
 export function buildOrderPdfBuffer(
   order: Order,
   singleResultId?: string,
-  activeSignatures?: Signature[]
+  activeSignatures?: Signature[],
+  template?: ReportTemplate | null
 ): Buffer {
   const W = 595;
   const H = 842;
@@ -635,6 +900,13 @@ export function buildOrderPdfBuffer(
   const vetName = toPlainAsciiPdf(order.vet?.name || '-');
   const vetCrmv = toPlainAsciiPdf(order.vet?.crmv || '-');
   const vetClinic = toPlainAsciiPdf(order.vet?.clinic_name || 'Clínica Parceira');
+
+  const effectiveTemplate = template !== undefined ? template : order.template || null;
+  const tplCfg = extractPdfHeaderFooterFromTemplate(effectiveTemplate, {
+    protocolCode,
+    releaseStr,
+    orderDateStr,
+  });
 
   const pages: string[][] = [];
   let cmds: string[] = [];
@@ -715,46 +987,39 @@ export function buildOrderPdfBuffer(
     drawRectFill(0, H - 8, W, 8, NAVY_FILL);
     drawRectFill(0, H - 11, W, 3, TEAL_FILL);
 
-    // Left brand identity with Teal accent bar
+    // Left brand identity with Teal accent bar (alimentado pelo ReportTemplate)
     drawRectFill(M_LEFT, 777, 4, 42, TEAL_FILL);
-    drawText('VETLIFE', M_LEFT + 10, 804, 18, true, NAVY_FILL);
-    drawText('DIAGNÓSTICOS VETERINÁRIOS', M_LEFT + 10, 791, 9, true, TEAL_FILL);
-    drawText(
-      'Laboratório Clínico Veterinário | Controle de Qualidade PNCQ',
-      M_LEFT + 10,
-      780,
-      7.2,
-      false,
-      TEXT_MUTED
-    );
+    drawText(tplCfg.labTitle, M_LEFT + 10, 804, 18, true, NAVY_FILL);
+    drawText(tplCfg.labSubtitle, M_LEFT + 10, 791, 9, true, TEAL_FILL);
+    if (tplCfg.labTagline) {
+      drawText(tplCfg.labTagline, M_LEFT + 10, 780, 7.2, false, TEXT_MUTED);
+    }
 
-    // Right-aligned address / WhatsApp / CRMV / Protocolo
+    // Right-aligned lines (alimentado pelo ReportTemplate, suportando linhas extras)
     const rightEdge = W - M_RIGHT;
-    drawRightText(
-      'R. La Salles, 424 - Mocoquinha, São Sebastião do Paraíso - MG',
-      rightEdge,
-      812,
-      7.2,
-      false,
-      TEXT_DARK
-    );
-    drawRightText(
-      'WhatsApp: (35) 98458-1997 | vetlifelab.com.br',
-      rightEdge,
-      801,
-      7.4,
-      true,
-      TEAL_FILL
-    );
-    drawRightText('Registro CRMV-SP PJ 09842', rightEdge, 790, 7.2, false, TEXT_MUTED);
-    drawRightText(
-      `Protocolo: ${protocolCode} | Emissão: ${releaseStr}`,
-      rightEdge,
-      779,
-      7.4,
-      true,
-      NAVY_FILL
-    );
+    const rightCount = tplCfg.headerRightLines.length;
+    const yPositionsByCount: Record<number, number[]> = {
+      1: [796],
+      2: [804, 788],
+      3: [809, 796, 783],
+      4: [813, 802, 791, 780],
+      5: [815, 806, 797, 788, 779],
+    };
+    const rightYs = yPositionsByCount[rightCount] || yPositionsByCount[4];
+    tplCfg.headerRightLines.forEach((line, idx) => {
+      const yPos = rightYs[idx] ?? 780;
+      const isBold = line.style === 'teal' || line.style === 'navy';
+      const fontSize = isBold ? 7.4 : 7.2;
+      const colorCmd =
+        line.style === 'teal'
+          ? TEAL_FILL
+          : line.style === 'navy'
+            ? NAVY_FILL
+            : line.style === 'muted'
+              ? TEXT_MUTED
+              : TEXT_DARK;
+      drawRightText(line.text, rightEdge, yPos, fontSize, isBold, colorCmd);
+    });
 
     // Navy divider rule
     drawLine(M_LEFT, 769, W - M_RIGHT, 769, NAVY_STROKE, 1.5);
@@ -1423,39 +1688,35 @@ export function buildOrderPdfBuffer(
     // Teal rule above footer
     drawLine(M_LEFT, 88, W - M_RIGHT, 88, TEAL_STROKE, 1.1);
 
-    // 3-column contact strip: Endereço | Contato | Horários
-    const col1X = M_LEFT;
-    const col2X = M_LEFT + 186;
-    const col3X = M_LEFT + 356;
-
-    drawText('ENDEREÇO', col1X, 76, 6.8, true, NAVY_FILL);
-    drawText('R. La Salles, 424 - Mocoquinha', col1X, 66.5, 6.4, false, TEXT_MUTED);
-    drawText('São Sebastião do Paraíso - MG, 37950-000', col1X, 58, 6.4, false, TEXT_MUTED);
-
-    drawText('CONTATO', col2X, 76, 6.8, true, TEAL_FILL);
-    drawText('Recepção / Técnico: (35) 98458-1997', col2X, 66.5, 6.4, false, TEXT_MUTED);
-    drawText('Financeiro: (35) 98445-1372 | vetlifelab.com.br', col2X, 58, 6.4, false, TEXT_MUTED);
-
-    drawText('HORÁRIOS', col3X, 76, 6.8, true, NAVY_FILL);
-    drawText('Seg a Sex: 09:00 - 17:00 | Sáb: 09:00 - 11:00', col3X, 66.5, 6.4, false, TEXT_MUTED);
-    drawText('Plantões 24h | Consulta de laudos online 24h', col3X, 58, 6.4, false, TEXT_MUTED);
+    // 3-column contact strip (alimentado pelo ReportTemplate)
+    const colXs = [M_LEFT, M_LEFT + 186, M_LEFT + 356];
+    const colHeadingColors = [NAVY_FILL, TEAL_FILL, NAVY_FILL];
+    tplCfg.footerCols.forEach((col, cIdx) => {
+      const cx = colXs[cIdx];
+      drawText(col.heading, cx, 76, 6.8, true, colHeadingColors[cIdx]);
+      if (col.lines[0]) {
+        drawText(col.lines[0], cx, 66.5, 6.4, false, TEXT_MUTED);
+      }
+      if (col.lines[1]) {
+        drawText(col.lines[1], cx, 58, 6.4, false, TEXT_MUTED);
+      }
+    });
 
     // Subtle divider before disclaimer
     drawLine(M_LEFT, 49, W - M_RIGHT, 49, BORDER_STROKE, 0.5);
 
-    // Legal disclaimer
-    drawText(
-      'Este laudo possui caráter técnico-laboratorial e deve ser interpretado exclusivamente por Médico Veterinário. Documento validado eletronicamente.',
-      M_LEFT,
-      38,
-      6.1,
-      false,
-      TEXT_MUTED
-    );
+    // Legal disclaimer (alimentado pelo ReportTemplate)
+    const disclaimerLines = wrapHelveticaText(tplCfg.footerDisclaimer, CONTENT_W, 6.1, false).slice(0, 2);
+    if (disclaimerLines.length === 1) {
+      drawText(disclaimerLines[0], M_LEFT, 38, 6.1, false, TEXT_MUTED);
+    } else {
+      drawText(disclaimerLines[0], M_LEFT, 41, 6.0, false, TEXT_MUTED);
+      drawText(disclaimerLines[1], M_LEFT, 33.5, 6.0, false, TEXT_MUTED);
+    }
 
     // Bottom line with protocol and Página X de Y
     drawText(
-      `VetLife Diagnósticos Veterinários | Protocolo ${protocolCode}`,
+      `${tplCfg.footerBrandPrefix} | Protocolo ${protocolCode}`,
       M_LEFT,
       23,
       6.8,
@@ -1931,7 +2192,7 @@ export function buildBillingReportPdfBuffer(data: BillingReportPdfData): Buffer 
 
   const lines: Array<{ text: string; size: number; bold?: boolean }> = [
     { text: 'VETLIFE DIAGNOSTICOS VETERINARIOS - vetlifelab.com.br', size: 12, bold: true },
-    { text: 'Registro CRMV-SP PJ 09842 | Relatorio de Faturamento e Demonstrativo Financeiro', size: 8 },
+    { text: 'Relatório de Faturamento e Demonstrativo Financeiro', size: 8 },
     { text: `Emitido em: ${generatedStr}`, size: 8 },
     { text: EQ, size: 7.5 },
     { text: 'FILTROS APLICADOS', size: 9, bold: true },

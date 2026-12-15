@@ -53,7 +53,7 @@ export class PublicAndPortalUseCases {
         laboratory: {
           name: 'VetLife Laboratório de Patologia Clínica Veterinária',
           domain: 'vetlifelab.com.br',
-          crmv_pj: 'CRMV-SP PJ 09842',
+          crmv_pj: '',
           technical_responsible: 'Dr. Rafael Nogueira — CRBM-1 29410',
         },
         order: {
@@ -89,7 +89,7 @@ export class PublicAndPortalUseCases {
       laboratory: {
         name: 'VetLife Laboratório de Patologia Clínica Veterinária',
         domain: 'vetlifelab.com.br',
-        crmv_pj: 'CRMV-SP PJ 09842',
+        crmv_pj: '',
         technical_responsible: 'Dr. Rafael Nogueira — CRBM-1 29410',
       },
       order,

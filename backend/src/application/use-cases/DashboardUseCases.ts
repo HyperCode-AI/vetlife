@@ -180,7 +180,7 @@ export class DashboardUseCases {
             amount: logisticsAndTubesCost,
           },
           {
-            category: 'Controle de Qualidade Interno/Externo (PNCQ)',
+            category: 'Controle de Qualidade Interno/Externo',
             type: 'debit',
             amount: qualityControlCost,
           },

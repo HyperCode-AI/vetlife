@@ -864,108 +864,84 @@ export const DEFAULT_MERGED_REPORT_TEMPLATE: Pick<
   ReportTemplate,
   'name' | 'header_html' | 'body_template' | 'footer_html'
 > = {
-  name: 'Laudo Oficial VetLife (Padrão Unificado)',
+  name: 'Modelo Oficial VetLife — Laudo Laboratorial Completo',
   header_html: `<div style="font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
   <table style="width:100%;border-collapse:collapse;margin-bottom:10px;">
     <tr>
-      <td style="vertical-align:middle;width:54%;padding-right:12px;">
-        <div style="display:flex;align-items:center;gap:12px;">
-          <div>{{logo}}</div>
-          <div>
-            <div style="font-size:22px;font-weight:800;color:#0b2240;letter-spacing:-0.4px;line-height:1.1;">VetLife</div>
-            <div style="font-size:9.5px;font-weight:700;color:#118a8a;letter-spacing:0.6px;margin-top:2px;">LABORATÓRIO DE ANÁLISES CLÍNICAS VETERINÁRIAS</div>
-          </div>
+      <td style="vertical-align:middle;width:54%;padding:0 12px 0 0;">
+        <div style="border-left:4px solid #0D4F44;padding-left:10px;">
+          <div data-slot="lab-title" style="font-size:21px;font-weight:800;color:#0D4F44;letter-spacing:0.3px;line-height:1.1;">VETLIFE</div>
+          <div data-slot="lab-subtitle" style="font-size:10px;font-weight:700;color:#1E293B;letter-spacing:0.7px;margin-top:2px;">DIAGNÓSTICOS VETERINÁRIOS</div>
+          <div data-slot="lab-tagline" style="font-size:9.5px;color:#475569;margin-top:2px;">Laboratório Clínico Veterinário</div>
         </div>
       </td>
-      <td style="vertical-align:middle;width:46%;border-left:3px solid #118a8a;padding-left:12px;text-align:right;font-size:10px;color:#334155;line-height:1.45;">
-        <div style="font-weight:700;color:#0b2240;">R. La Salles, 424 - Mocoquinha</div>
-        <div>São Sebastião do Paraíso/MG • CEP: 37950-000</div>
-        <div>Tel / WhatsApp: <strong style="color:#118a8a;">(35) 98458-1997</strong></div>
-        <div style="font-size:9.5px;color:#475569;">CRMV-SP PJ 09842 • Controle de Qualidade PNCQ</div>
+      <td style="vertical-align:middle;width:46%;padding-left:12px;text-align:right;font-size:9.5px;color:#334155;line-height:1.45;">
+        <div data-slot="header-right-1" style="font-weight:600;color:#1E293B;">R. La Salles, 424 - Mocoquinha, São Sebastião do Paraíso - MG</div>
+        <div data-slot="header-right-2">WhatsApp: <strong style="color:#0D4F44;">(35) 98458-1997</strong> | vetlifelab.com.br</div>
+        <div data-slot="header-meta" style="color:#475569;">Protocolo: <strong style="color:#1E293B;">{{protocolo}}</strong> | Emissão: {{data}}</div>
       </td>
     </tr>
   </table>
-  <div style="height:3px;background:#0b2240;border-radius:2px;margin-bottom:10px;"></div>
-  <table style="width:100%;border-collapse:collapse;font-size:11px;border:1px solid #cbd5e1;">
-    <tr>
-      <td style="width:17%;background:#0b2240;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Protocolo:</td>
-      <td style="width:33%;background:#f0f8f8;color:#0b2240;font-weight:800;padding:5px 8px;border:1px solid #cbd5e1;">{{protocolo}}</td>
-      <td style="width:17%;background:#118a8a;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Data Cadastro:</td>
-      <td style="width:33%;background:#ffffff;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{data_pedido}}</td>
-    </tr>
-    <tr>
-      <td style="background:#0b2240;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Paciente:</td>
-      <td style="background:#ffffff;color:#0b2240;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">{{paciente}}</td>
-      <td style="background:#118a8a;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Liberação:</td>
-      <td style="background:#f8fbfb;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{data_liberacao}}</td>
-    </tr>
-    <tr>
-      <td style="background:#0b2240;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Espécie:</td>
-      <td style="background:#f8fbfb;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{especie}}</td>
-      <td style="background:#118a8a;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Raça:</td>
-      <td style="background:#ffffff;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{raca}}</td>
-    </tr>
-    <tr>
-      <td style="background:#0b2240;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Sexo:</td>
-      <td style="background:#ffffff;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{sexo}}</td>
-      <td style="background:#118a8a;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Idade:</td>
-      <td style="background:#f8fbfb;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{idade}}</td>
-    </tr>
-    <tr>
-      <td style="background:#0b2240;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Tutor:</td>
-      <td style="background:#f8fbfb;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{tutor}}</td>
-      <td style="background:#118a8a;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">Clínica:</td>
-      <td style="background:#ffffff;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{clinica}}</td>
-    </tr>
-    <tr>
-      <td style="background:#0b2240;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">M.V. Solicitante:</td>
-      <td style="background:#ffffff;color:#0f172a;font-weight:600;padding:5px 8px;border:1px solid #cbd5e1;">{{veterinario}}</td>
-      <td style="background:#118a8a;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">CRMV:</td>
-      <td style="background:#f8fbfb;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{crmv}}</td>
-    </tr>
-  </table>
+  <div style="height:2.5px;background:#0D4F44;border-radius:2px;margin-bottom:8px;"></div>
 </div>`,
   body_template: `<div style="font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
-  <div style="background:#f0f8f8;border:1px solid #118a8a;border-left:4px solid #118a8a;border-radius:6px;padding:9px 13px;margin-bottom:12px;">
-    <div style="font-size:13px;font-weight:800;color:#0b2240;">{{protocolo}} — {{exame}}</div>
-    <div style="font-size:10.5px;color:#118a8a;font-weight:600;margin-top:2px;">Seção: {{secao}} • Liberado eletronicamente em {{data_liberacao}}</div>
-  </div>
-  <div style="background:#0b2240;color:#ffffff;font-size:11.5px;font-weight:800;letter-spacing:0.6px;padding:6px 12px;border-radius:4px 4px 0 0;margin-bottom:8px;">RESULTADO(S)</div>
+  <table style="width:100%;border-collapse:collapse;font-size:10.5px;border:1px solid #cbd5e1;margin-bottom:12px;">
+    <tr>
+      <td style="width:18%;background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">PACIENTE</td>
+      <td style="width:32%;background:#E8F4F2;color:#0f172a;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">{{paciente}}</td>
+      <td style="width:18%;background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">PROTOCOLO</td>
+      <td style="width:32%;background:#F8FAFC;color:#0D4F44;font-weight:800;padding:5px 8px;border:1px solid #cbd5e1;">{{protocolo}}</td>
+    </tr>
+    <tr>
+      <td style="background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">ESPÉCIE / RAÇA</td>
+      <td style="background:#F8FAFC;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{especie}} / {{raca}}</td>
+      <td style="background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">SEXO / IDADE</td>
+      <td style="background:#E8F4F2;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{sexo}} / {{idade}}</td>
+    </tr>
+    <tr>
+      <td style="background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">TUTOR(A)</td>
+      <td style="background:#E8F4F2;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{tutor}}</td>
+      <td style="background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">CONTATO</td>
+      <td style="background:#F8FAFC;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{contato}}</td>
+    </tr>
+    <tr>
+      <td style="background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">VETERINÁRIO</td>
+      <td style="background:#F8FAFC;color:#0f172a;font-weight:600;padding:5px 8px;border:1px solid #cbd5e1;">{{veterinario}} ({{crmv}})</td>
+      <td style="background:#1E293B;color:#ffffff;font-weight:700;padding:5px 8px;border:1px solid #cbd5e1;">CLÍNICA / DATA</td>
+      <td style="background:#E8F4F2;color:#0f172a;padding:5px 8px;border:1px solid #cbd5e1;">{{clinica}} | {{data}}</td>
+    </tr>
+  </table>
+  <div style="background:#1E293B;color:#ffffff;font-size:11px;font-weight:800;letter-spacing:0.6px;padding:6px 12px;border-radius:4px 4px 0 0;margin-bottom:8px;">RESULTADO(S) ANALÍTICO(S)</div>
   <div>{{resultados}}</div>
-  <div style="margin-top:12px;background:#f0f8f8;border:1px solid #cbd5e1;border-left:3px solid #118a8a;border-radius:4px;padding:9px 12px;">
-    <div style="font-size:10.5px;font-weight:800;color:#0b2240;letter-spacing:0.4px;margin-bottom:5px;text-transform:uppercase;">VALORES DE REFERÊNCIA / PARÂMETROS</div>
+  <div style="margin-top:12px;background:#F8FAFC;border:1px solid #cbd5e1;border-left:3px solid #0D4F44;border-radius:4px;padding:9px 12px;">
+    <div style="font-size:10.5px;font-weight:800;color:#1E293B;letter-spacing:0.4px;margin-bottom:5px;text-transform:uppercase;">VALORES DE REFERÊNCIA / PARÂMETROS</div>
     <div style="font-size:10.5px;color:#334155;line-height:1.5;">{{referencias}}</div>
   </div>
-  <div style="margin-top:10px;background:#f8fbfb;border:1px solid #cbd5e1;border-radius:4px;padding:9px 12px;">
-    <div style="font-size:10.5px;font-weight:800;color:#0b2240;letter-spacing:0.4px;margin-bottom:4px;text-transform:uppercase;">NOTA / OBSERVAÇÕES TÉCNICAS</div>
-    <div style="font-size:10.5px;color:#334155;line-height:1.45;">{{observacoes}}</div>
-  </div>
 </div>`,
-  footer_html: `<div style="font-family:Arial,Helvetica,sans-serif;color:#334155;margin-top:18px;">
+  footer_html: `<div style="font-family:Arial,Helvetica,sans-serif;color:#334155;margin-top:14px;">
   {{assinaturas}}
-  <div style="height:2px;background:#118a8a;margin-top:10px;margin-bottom:8px;"></div>
-  <table style="width:100%;border-collapse:collapse;background:#f0f8f8;border:1px solid #cbd5e1;font-size:9.5px;color:#334155;">
+  <div style="height:2px;background:#0D4F44;margin-top:10px;margin-bottom:8px;"></div>
+  <table style="width:100%;border-collapse:collapse;background:#F8FAFC;border:1px solid #cbd5e1;font-size:9.5px;color:#334155;">
     <tr>
-      <td style="width:36%;padding:7px 10px;border-right:1px solid #cbd5e1;vertical-align:top;">
-        <div style="font-weight:800;color:#0b2240;margin-bottom:2px;">ENDEREÇO</div>
+      <td data-slot="footer-col-1" style="width:36%;padding:7px 10px;border-right:1px solid #cbd5e1;vertical-align:top;">
+        <div style="font-weight:800;color:#1E293B;margin-bottom:2px;">ENDEREÇO</div>
         <div>R. La Salles, 424 - Mocoquinha</div>
-        <div>São Sebastião do Paraíso/MG • CEP: 37950-000</div>
+        <div>São Sebastião do Paraíso - MG, 37950-000</div>
       </td>
-      <td style="width:34%;padding:7px 10px;border-right:1px solid #cbd5e1;vertical-align:top;">
-        <div style="font-weight:800;color:#0b2240;margin-bottom:2px;">CONTATO</div>
-        <div>Tel / WhatsApp: (35) 98458-1997</div>
-        <div>Site: vetlifelab.com.br</div>
+      <td data-slot="footer-col-2" style="width:34%;padding:7px 10px;border-right:1px solid #cbd5e1;vertical-align:top;">
+        <div style="font-weight:800;color:#0D4F44;margin-bottom:2px;">CONTATO</div>
+        <div>Recepção / Técnico: (35) 98458-1997</div>
+        <div>Financeiro: (35) 98445-1372 | vetlifelab.com.br</div>
       </td>
-      <td style="width:30%;padding:7px 10px;vertical-align:top;">
-        <div style="font-weight:800;color:#0b2240;margin-bottom:2px;">HORÁRIOS</div>
-        <div>Seg a Sex: 08h às 18h</div>
-        <div>Sábado: 08h às 12h</div>
+      <td data-slot="footer-col-3" style="width:30%;padding:7px 10px;vertical-align:top;">
+        <div style="font-weight:800;color:#1E293B;margin-bottom:2px;">HORÁRIOS</div>
+        <div>Seg a Sex: 09:00 - 17:00 | Sáb: 09:00 - 11:00</div>
+        <div>Plantões 24h | Consulta de laudos online 24h</div>
       </td>
     </tr>
   </table>
-  <div style="margin-top:8px;text-align:center;font-size:8.5px;color:#64748b;line-height:1.4;">
-    Este laudo tem caráter complementar e deve ser interpretado exclusivamente por Médico Veterinário em conjunto com o histórico clínico do paciente.<br/>
-    Documento assinado eletronicamente • Autenticidade verificável em <strong>vetlifelab.com.br/consulta</strong> informando o protocolo <strong>{{protocolo}}</strong>.
+  <div data-slot="footer-disclaimer" style="margin-top:8px;text-align:center;font-size:8.5px;color:#64748b;line-height:1.4;">
+    Este laudo possui caráter técnico-laboratorial e deve ser interpretado exclusivamente por Médico Veterinário. Documento validado eletronicamente.
   </div>
 </div>`,
 };
@@ -1649,17 +1625,29 @@ export function renderReportHtmlWithDynamicTags(
   const firstExamSection =
     order.results?.[0]?.section || order.results?.[0]?.exam?.section || 'Geral';
   const logoHtml = `<img src="/images/vetlife-logo.jpg" alt="VetLife" style="height:46px;width:auto;object-fit:contain;border-radius:8px;vertical-align:middle;" />`;
+  const stripDeprecatedLabHeaderPhrases = (fragment: string): string =>
+    fragment
+      .replace(
+        /<div\b[^>]*>[^<]*(?:CRMV-SP\s*PJ\s*09842|Controle\s+de\s+Qualidade\s+PNCQ)[^<]*<\/div>/gi,
+        ''
+      )
+      .replace(/\s*(?:•|\||-)?\s*Registro\s+CRMV-SP\s*PJ\s*09842/gi, '')
+      .replace(/\s*(?:•|\||-)?\s*CRMV-SP\s*PJ\s*09842/gi, '')
+      .replace(/\s*(?:•|\||-)?\s*Controle\s+de\s+Qualidade\s+PNCQ/gi, '');
+
   const sanitizedHeaderRaw = balanceUnclosedTableTags(
-    sanitizeReportHtmlFragment(template.header_html || '')
+    stripDeprecatedLabHeaderPhrases(sanitizeReportHtmlFragment(template.header_html || ''))
   );
   const sanitizedBodyRaw = balanceUnclosedTableTags(
     sanitizeReportHtmlFragment(template.body_template || '')
   );
   let sanitizedFooterRaw = balanceUnclosedTableTags(
-    sanitizeReportHtmlFragment(template.footer_html || '')
+    stripDeprecatedLabHeaderPhrases(sanitizeReportHtmlFragment(template.footer_html || ''))
   );
   const hasLogoInHeader =
-    sanitizedHeaderRaw.includes('{{logo}}') || sanitizedHeaderRaw.includes('<img');
+    sanitizedHeaderRaw.includes('{{logo}}') ||
+    sanitizedHeaderRaw.includes('<img') ||
+    sanitizedHeaderRaw.includes('data-slot="lab-title"');
   const cleanHeaderHtml = hasLogoInHeader
     ? sanitizedHeaderRaw
     : `<div style="display:flex;align-items:center;gap:12px;">${logoHtml}<div style="flex:1;">${sanitizedHeaderRaw}</div></div>`;
@@ -1679,20 +1667,28 @@ export function renderReportHtmlWithDynamicTags(
     ? resolveExamReportMetadata(order.results[0])
     : { material: '', method: '' };
 
+  const contactText =
+    patient?.tutor_phone?.trim() ||
+    patient?.tutor_email?.trim() ||
+    vet?.phone?.trim() ||
+    '-';
+
   const replacements: Record<string, string> = {
     '{{logo}}': logoHtml,
-    '{{paciente}}': escapeHtml(patient?.name || 'N/D'),
-    '{{especie}}': escapeHtml(patient?.species || 'N/D'),
+    '{{paciente}}': escapeHtml(patient?.name || '-'),
+    '{{especie}}': escapeHtml(patient?.species || '-'),
     '{{raca}}': escapeHtml(patient?.breed || 'SRD'),
     '{{sexo}}': escapeHtml(
-      patient?.gender === 'F' ? 'Fêmea' : patient?.gender === 'M' ? 'Macho' : patient?.gender || 'N/D'
+      patient?.gender === 'F' ? 'Fêmea' : patient?.gender === 'M' ? 'Macho' : patient?.gender || '-'
     ),
-    '{{idade}}': escapeHtml(ageLabel),
-    '{{tutor}}': escapeHtml(patient?.tutor_name || 'N/D'),
-    '{{veterinario}}': escapeHtml(vet?.name || 'N/D'),
-    '{{crmv}}': escapeHtml(vet?.crmv || 'N/D'),
+    '{{idade}}': escapeHtml(ageLabel || '-'),
+    '{{tutor}}': escapeHtml(patient?.tutor_name || '-'),
+    '{{contato}}': escapeHtml(contactText),
+    '{{veterinario}}': escapeHtml(vet?.name || '-'),
+    '{{crmv}}': escapeHtml(vet?.crmv || '-'),
     '{{clinica}}': escapeHtml(vet?.clinic_name || 'Particular / Atendimento Direto'),
-    '{{protocolo}}': escapeHtml(order.protocol_code),
+    '{{protocolo}}': escapeHtml(order.protocol_code || '-'),
+    '{{data}}': escapeHtml(releaseDate),
     '{{data_pedido}}': escapeHtml(orderDate),
     '{{data_liberacao}}': escapeHtml(releaseDate),
     '{{exame}}': escapeHtml(firstExamName),

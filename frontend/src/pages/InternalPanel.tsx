@@ -6842,6 +6842,9 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                   <p className="text-[12px] text-[#707070]">
                     Edite normalmente sem precisar escrever HTML. A visualização ao vivo ao lado mostra exatamente como o laudo será salvo.
                   </p>
+                  <p className="mt-1 text-[11.5px] font-medium text-[#0D4F44] bg-[#E8F4F2] border border-[#0D4F44]/20 rounded-xl px-3 py-1.5 inline-block">
+                    Edições no Cabeçalho e Rodapé deste modelo refletem automaticamente no Preview ao Vivo, na Impressão HTML e no PDF oficial gerado.
+                  </p>
                 </div>
                 <div className="w-full sm:w-72">
                   <SearchableSelectField
@@ -6871,10 +6874,12 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                     '{{sexo}}',
                     '{{idade}}',
                     '{{tutor}}',
+                    '{{contato}}',
                     '{{veterinario}}',
                     '{{crmv}}',
                     '{{clinica}}',
                     '{{protocolo}}',
+                    '{{data}}',
                     '{{data_pedido}}',
                     '{{data_liberacao}}',
                     '{{exame}}',
@@ -7091,7 +7096,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                       footer_html: DEFAULT_MERGED_REPORT_TEMPLATE.footer_html,
                     });
                     showToast(
-                      'Layout Padrão (VetLife + Analabvet) aplicado! Clique em "Salvar Modelo de Laudo" para gravar.'
+                      'Layout Oficial VetLife (Padrão Unificado) aplicado! Clique em "Salvar Modelo de Laudo" para gravar.'
                     );
                   }}
                   className="px-5 py-2.5 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] border border-slate-200 text-[#0b2240] text-[13px] font-semibold transition cursor-pointer"

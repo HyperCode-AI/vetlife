@@ -531,6 +531,7 @@ export class OrderAndRoutineUseCases {
 
     const nowIso = new Date().toISOString();
     const activeSignatures = await this.repo.listSignatures(true);
+    const defaultTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
@@ -540,7 +541,15 @@ export class OrderAndRoutineUseCases {
       if (resultId && res.id !== resultId) continue;
       const examCode = (res.exam?.code || 'EXM').replace(/[^a-zA-Z0-9_-]/g, '');
       const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
-      const examPdfBuffer = customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures);
+      let examTemplate = order.template || defaultTemplate;
+      if (!options?.template_id && res.exam?.reference_template_id) {
+        const linked = await this.repo
+          .findReportTemplateById(res.exam.reference_template_id)
+          .catch(() => null);
+        if (linked) examTemplate = linked;
+      }
+      const examPdfBuffer =
+        customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures, examTemplate);
       const uploadedExam = await uploadPdfToVercelBlob(
         `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
         examPdfBuffer,
@@ -563,7 +572,9 @@ export class OrderAndRoutineUseCases {
 
     if (allReleased) {
       const customFullBuf = this.decodeValidatedPdfBase64(options?.pdf_base64);
-      const fullPdfBuffer = customFullBuf || buildOrderPdfBuffer(refreshed, undefined, activeSignatures);
+      const fullTemplate = refreshed.template || defaultTemplate;
+      const fullPdfBuffer =
+        customFullBuf || buildOrderPdfBuffer(refreshed, undefined, activeSignatures, fullTemplate);
       const uploadedFull = await uploadPdfToVercelBlob(
         `laudos/${refreshed.protocol_code}/laudo-completo-${refreshed.protocol_code}.pdf`,
         fullPdfBuffer,
@@ -600,6 +611,7 @@ export class OrderAndRoutineUseCases {
     }
 
     const activeSignatures = await this.repo.listSignatures(true);
+    const defaultTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
@@ -612,7 +624,15 @@ export class OrderAndRoutineUseCases {
         ''
       );
       const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
-      const examPdfBuffer = customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures);
+      let examTemplate = order.template || defaultTemplate;
+      if (res.exam?.reference_template_id) {
+        const linked = await this.repo
+          .findReportTemplateById(res.exam.reference_template_id)
+          .catch(() => null);
+        if (linked) examTemplate = linked;
+      }
+      const examPdfBuffer =
+        customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures, examTemplate);
       const uploadedExam = await uploadPdfToVercelBlob(
         `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
         examPdfBuffer,
@@ -630,7 +650,9 @@ export class OrderAndRoutineUseCases {
     }
 
     const customFullBuf = this.decodeValidatedPdfBase64(options?.pdf_base64);
-    const fullPdfBuffer = customFullBuf || buildOrderPdfBuffer(order, undefined, activeSignatures);
+    const fullTemplate = order.template || defaultTemplate;
+    const fullPdfBuffer =
+      customFullBuf || buildOrderPdfBuffer(order, undefined, activeSignatures, fullTemplate);
     const uploadedFull = await uploadPdfToVercelBlob(
       `laudos/${order.protocol_code}/laudo-completo-${order.protocol_code}.pdf`,
       fullPdfBuffer,

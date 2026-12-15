@@ -22,6 +22,7 @@ import {
   buildThermalLabelsPdfBuffer,
   decodeImageDataUrlForPdf,
   encodePdfWinAnsiLiteral,
+  extractPdfHeaderFooterFromTemplate,
 } from '../utils/pdfStorage';
 
 /**
@@ -1397,6 +1398,7 @@ async function runCrudUnitTests(): Promise<void> {
         },
         vet: {
           ...baseOrder.vet!,
+          crmv: 'CRMV-MG 11691',
           clinic_name: 'Espaço Pet',
         },
         results: [raspadoResult],
@@ -1462,6 +1464,11 @@ async function runCrudUnitTests(): Promise<void> {
         `PDF deve preservar acentuação no rótulo fixo '${fixedLabel}' (esperado '${encoded}')`
       );
     }
+
+    // Garante que PNCQ e Registro CRMV-SP PJ 09842 foram removidos do cabeçalho do PDF
+    assert.ok(!pdfStr.includes('PNCQ'), 'PDF não deve conter "PNCQ" no cabeçalho');
+    assert.ok(!pdfStr.includes('09842'), 'PDF não deve conter registro "09842" no cabeçalho');
+    assert.ok(!pdfStr.includes('CRMV-SP'), 'PDF não deve conter "CRMV-SP" fixo no cabeçalho');
 
     // Verifica integridade da tabela xref (cada offset aponta exatamente para "<id> 0 obj")
     const startXrefMatch = pdfStr.match(/startxref\n(\d+)\n%%EOF/);
@@ -1791,10 +1798,116 @@ async function runCrudUnitTests(): Promise<void> {
     assert.ok(!bioOnlyHtml.includes('vetlife-hemograma-table'), 'Painel somente bioquímico deve renderizar tabela normal de 3 colunas');
     assert.ok(!bioOnlyHtml.includes('vetlife-mixed-extra-section'), 'Painel somente bioquímico não deve renderizar bloco misto');
 
-    console.log('✅ [18/18] Unit Test: Painel Misto (Hemograma + Bioquímica), cálculo /mm³ e herança de refs [057]');
+    console.log('✅ [18/19] Unit Test: Painel Misto (Hemograma + Bioquímica), cálculo /mm³ e herança de refs [057]');
   }
 
-  console.log('\n🎉 TODOS OS 18 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 19. UNIT TEST: TEMPLATE UNIFICADO EDITÁVEL REFLETIDO NO PDF NATIVO E HTML
+  // =========================================================================
+  {
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+    const sampleRes = baseOrder.results![0];
+
+    // 19a. Template padrão unificado contém todos os data-slots e substitui {{contato}}, {{raca}}, {{sexo}}, {{idade}}, {{clinica}}, {{data}}
+    for (const slot of [
+      'data-slot="lab-title"',
+      'data-slot="lab-subtitle"',
+      'data-slot="lab-tagline"',
+      'data-slot="header-right-1"',
+      'data-slot="header-right-2"',
+      'data-slot="header-meta"',
+      'data-slot="footer-col-1"',
+      'data-slot="footer-col-2"',
+      'data-slot="footer-col-3"',
+      'data-slot="footer-disclaimer"',
+    ]) {
+      assert.ok(
+        defaultTpl.header_html.includes(slot) || defaultTpl.footer_html.includes(slot),
+        `Template padrão unificado deve conter ${slot}`
+      );
+    }
+
+    const renderedUnified = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: { ...baseOrder.patient!, tutor_phone: '(35) 98888-7777' },
+      vet: baseOrder.vet!,
+      exam: sampleRes.exam!,
+      result: sampleRes,
+    });
+    assert.ok(renderedUnified.includes('(35) 98888-7777'), 'Tag {{contato}} deve ser substituída no HTML');
+    assert.ok(!/\{\{[a-z0-9_]+\}\}/i.test(renderedUnified), 'Nenhuma tag {{...}} crua deve sobrar no HTML renderizado');
+
+    // 19b. Edições feitas pelo cliente no ReportTemplate (Controllab, CRMV-MG, telefone e aviso) refletem no PDF nativo
+    const customTemplate = {
+      ...defaultTpl,
+      header_html: defaultTpl.header_html
+        .replace(
+          'Laboratório Clínico Veterinário',
+          'Laboratório Clínico Veterinário | Controllab'
+        )
+        .replace(
+          '<div data-slot="header-meta"',
+          '<div>Registro CRMV-MG PJ 99999</div><div data-slot="header-meta"'
+        ),
+      footer_html: defaultTpl.footer_html
+        .replace('Recepção / Técnico: (35) 98458-1997', 'Recepção / Técnico: (35) 99999-8888')
+        .replace(
+          'Este laudo possui caráter técnico-laboratorial e deve ser interpretado exclusivamente por Médico Veterinário. Documento validado eletronicamente.',
+          'Aviso técnico customizado pelo laboratório VetLife.'
+        ),
+    };
+
+    const extracted = extractPdfHeaderFooterFromTemplate(customTemplate, {
+      protocolCode: baseOrder.protocol_code,
+      releaseStr: '14/12/2026 17:30',
+      orderDateStr: '14/12/2026',
+    });
+    assert.strictEqual(extracted.labTagline, 'Laboratório Clínico Veterinário | Controllab');
+    assert.ok(
+      extracted.headerRightLines.some((l) => l.text === 'Registro CRMV-MG PJ 99999'),
+      'Extrator deve capturar linha extra adicionada pelo cliente no cabeçalho direito'
+    );
+    assert.ok(
+      extracted.footerCols[1].lines.some((l) => l.includes('(35) 99999-8888')),
+      'Extrator deve capturar telefone editado na coluna 2 do rodapé'
+    );
+    assert.strictEqual(
+      extracted.footerDisclaimer,
+      'Aviso técnico customizado pelo laboratório VetLife.'
+    );
+
+    const customPdfStr = buildOrderPdfBuffer(
+      baseOrder,
+      sampleRes.id,
+      undefined,
+      customTemplate
+    ).toString('latin1');
+    assert.ok(customPdfStr.startsWith('%PDF-1.4'));
+    assert.ok(
+      customPdfStr.includes(encodePdfWinAnsiLiteral('Laboratório Clínico Veterinário | Controllab')),
+      'PDF deve refletir tagline editada ("Controllab") do ReportTemplate'
+    );
+    assert.ok(
+      customPdfStr.includes('Registro CRMV-MG PJ 99999'),
+      'PDF deve refletir linha extra ("Registro CRMV-MG PJ 99999") adicionada no ReportTemplate'
+    );
+    assert.ok(
+      customPdfStr.includes(encodePdfWinAnsiLiteral('(35) 99999-8888')),
+      'PDF deve refletir telefone editado no rodapé do ReportTemplate'
+    );
+    assert.ok(
+      customPdfStr.includes(encodePdfWinAnsiLiteral('Aviso técnico customizado pelo laboratório VetLife.')),
+      'PDF deve refletir aviso técnico editado no rodapé do ReportTemplate'
+    );
+
+    console.log('✅ [19/19] Unit Test: Template padrão unificado editável refletido no HTML e PDF nativo');
+  }
+
+  console.log('\n🎉 TODOS OS 19 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

@@ -1300,19 +1300,22 @@ export class ReportRendererService {
     const logoHtml = `<img src="/images/vetlife-logo.jpg" alt="VetLife" style="height:44px;width:auto;object-fit:contain;border-radius:8px;" />`;
     const signaturesHtml = buildSignaturesBlockHtml(signatures);
 
+    const orderDateFormatted = new Date(order.created_at).toLocaleDateString('pt-BR');
     const replacements: Record<string, string> = {
       '{{logo}}': logoHtml,
-      '{{paciente}}': escapeHtml(patient.name),
-      '{{especie}}': escapeHtml(patient.species),
-      '{{raca}}': escapeHtml(patient.breed),
-      '{{sexo}}': patient.gender === 'M' ? 'Macho' : 'Fêmea',
+      '{{paciente}}': escapeHtml(patient.name || '-'),
+      '{{especie}}': escapeHtml(patient.species || '-'),
+      '{{raca}}': escapeHtml(patient.breed || '-'),
+      '{{sexo}}': patient.gender === 'M' ? 'Macho' : patient.gender === 'F' ? 'Fêmea' : escapeHtml(patient.gender || '-'),
       '{{idade}}': escapeHtml(patient.age_label || `${patient.age_days || 365} dias`),
-      '{{tutor}}': escapeHtml(patient.tutor_name),
-      '{{veterinario}}': escapeHtml(vet.name),
-      '{{crmv}}': escapeHtml(vet.crmv),
-      '{{clinica}}': escapeHtml(vet.clinic_name),
-      '{{protocolo}}': escapeHtml(order.protocol_code),
-      '{{data_pedido}}': new Date(order.created_at).toLocaleDateString('pt-BR'),
+      '{{tutor}}': escapeHtml(patient.tutor_name || '-'),
+      '{{contato}}': escapeHtml(patient.tutor_phone || '-'),
+      '{{veterinario}}': escapeHtml(vet.name || '-'),
+      '{{crmv}}': escapeHtml(vet.crmv || '-'),
+      '{{clinica}}': escapeHtml(vet.clinic_name || 'Clínica Parceira'),
+      '{{protocolo}}': escapeHtml(order.protocol_code || '-'),
+      '{{data}}': releaseDateFormatted,
+      '{{data_pedido}}': orderDateFormatted,
       '{{data_liberacao}}': releaseDateFormatted,
       '{{exame}}': escapeHtml(`${exam.code} - ${exam.name}`),
       '{{secao}}': escapeHtml(exam.section),
