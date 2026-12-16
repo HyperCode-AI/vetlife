@@ -180,6 +180,8 @@ export function errorHandler(
     }
   }
 
+  console.error('[VetLife API Error]', err);
+
   const friendlyFallback =
     'Ocorreu uma instabilidade temporária ao processar sua solicitação. Tente novamente em instantes.';
 

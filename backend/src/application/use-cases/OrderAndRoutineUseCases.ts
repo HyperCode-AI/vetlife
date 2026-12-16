@@ -517,7 +517,11 @@ export class OrderAndRoutineUseCases {
       exam_pdfs_base64?: Record<string, string>;
     }
   ): Promise<Order> {
-    const order = await this.getOrderById(orderId);
+    const [order, activeSignatures] = await Promise.all([
+      this.getOrderById(orderId),
+      this.repo.listSignatures(true).catch(() => []),
+    ]);
+
     if (options?.template_id) {
       try {
         const selectedTpl = await this.repo.findReportTemplateById(options.template_id);
@@ -529,54 +533,86 @@ export class OrderAndRoutineUseCases {
       }
     }
 
+    const defaultTemplate =
+      order.template || (await this.repo.getDefaultReportTemplate().catch(() => null));
     const nowIso = new Date().toISOString();
-    const activeSignatures = await this.repo.listSignatures(true).catch(() => []);
-    const defaultTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
         : undefined;
 
-    let releasedCount = 0;
-    for (const res of order.results || []) {
-      if (resultId && res.id !== resultId && res.exam_id !== resultId) continue;
-      releasedCount++;
-      const examCode = (res.exam?.code || 'EXM').replace(/[^a-zA-Z0-9_-]/g, '');
-      const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
-      let examTemplate = order.template || defaultTemplate;
-      if (!options?.template_id && res.exam?.reference_template_id) {
-        const linked = await this.repo
-          .findReportTemplateById(res.exam.reference_template_id)
-          .catch(() => null);
-        if (linked) examTemplate = linked;
-      }
-      const examPdfBuffer =
-        customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures, examTemplate);
-      const uploadedExam = await uploadPdfToVercelBlob(
-        `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
-        examPdfBuffer,
-        fallbackOrigin
-      );
-      await this.repo.updateExamResult(order.id, res.id, {
-        released_at: nowIso,
-        released_by: releasedByUserId || 'usr-biomed-001',
-        pdf_url: uploadedExam.url,
-      });
-    }
+    const targetResults = (order.results || []).filter(
+      (res) => !resultId || res.id === resultId || res.exam_id === resultId
+    );
 
-    if (resultId && releasedCount === 0) {
+    if (resultId && targetResults.length === 0) {
       throw new NotFoundError(
         `Exame '${resultId}' não encontrado no atendimento '${order.protocol_code}'.`
       );
     }
 
-    const refreshed = await this.getOrderById(order.id);
-    if (order.template) {
-      refreshed.template = order.template;
+    // Pré-carrega templates vinculados distintos em paralelo (evita N queries em série)
+    const linkedTemplateMap = new Map<string, any>();
+    if (!options?.template_id) {
+      const uniqueTplIds = Array.from(
+        new Set(
+          targetResults
+            .map((r) => r.exam?.reference_template_id)
+            .filter((id): id is string => Boolean(id && id !== defaultTemplate?.id))
+        )
+      );
+      if (uniqueTplIds.length > 0) {
+        const fetched = await Promise.all(
+          uniqueTplIds.map((tid) => this.repo.findReportTemplateById(tid).catch(() => null))
+        );
+        uniqueTplIds.forEach((tid, idx) => {
+          if (fetched[idx]) linkedTemplateMap.set(tid, fetched[idx]);
+        });
+      }
     }
+
+    // Gera PDFs por exame, faz upload e persiste liberação em paralelo
+    const updatedMap = new Map<string, { released_at: string; released_by: string; pdf_url: string }>();
+    await Promise.all(
+      targetResults.map(async (res) => {
+        const examCode = (res.exam?.code || 'EXM').replace(/[^a-zA-Z0-9_-]/g, '');
+        const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
+        const examTemplate =
+          (!options?.template_id &&
+            res.exam?.reference_template_id &&
+            linkedTemplateMap.get(res.exam.reference_template_id)) ||
+          order.template ||
+          defaultTemplate;
+        const examPdfBuffer =
+          customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures, examTemplate);
+        const uploadedExam = await uploadPdfToVercelBlob(
+          `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
+          examPdfBuffer,
+          fallbackOrigin
+        );
+        const releasedBy = releasedByUserId || 'usr-biomed-001';
+        await this.repo.updateExamResult(order.id, res.id, {
+          released_at: nowIso,
+          released_by: releasedBy,
+          pdf_url: uploadedExam.url,
+        });
+        updatedMap.set(res.id, {
+          released_at: nowIso,
+          released_by: releasedBy,
+          pdf_url: uploadedExam.url,
+        });
+      })
+    );
+
+    // Atualiza o snapshot em memória sem refazer uma segunda leitura completa do banco
+    const mergedResults = (order.results || []).map((r) => {
+      const upd = updatedMap.get(r.id);
+      return upd ? { ...r, ...upd } : r;
+    });
+    const refreshed: Order = { ...order, results: mergedResults };
+
     const allReleased =
-      (refreshed.results || []).length > 0 &&
-      (refreshed.results || []).every((r) => Boolean(r.released_at));
+      mergedResults.length > 0 && mergedResults.every((r) => Boolean(r.released_at));
 
     if (allReleased) {
       const customFullBuf = this.decodeValidatedPdfBase64(options?.pdf_base64);
@@ -618,44 +654,65 @@ export class OrderAndRoutineUseCases {
       throw new NotFoundError(`Atendimento '${orderId}' não encontrado.`);
     }
 
-    const activeSignatures = await this.repo.listSignatures(true).catch(() => []);
-    const defaultTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
+    const [activeSignatures, defaultTemplate] = await Promise.all([
+      this.repo.listSignatures(true).catch(() => []),
+      order.template
+        ? Promise.resolve(order.template)
+        : this.repo.getDefaultReportTemplate().catch(() => null),
+    ]);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
         : undefined;
 
-    const examPdfs: Array<{ result_id: string; pdf_url: string }> = [];
-    for (const res of order.results || []) {
-      const examCode = (res.exam?.code || (res as any).exam_code || 'EXM').replace(
-        /[^a-zA-Z0-9_-]/g,
-        ''
+    const resultsList = order.results || [];
+    const linkedTemplateMap = new Map<string, any>();
+    const uniqueTplIds = Array.from(
+      new Set(
+        resultsList
+          .map((r) => r.exam?.reference_template_id)
+          .filter((id): id is string => Boolean(id && id !== defaultTemplate?.id))
+      )
+    );
+    if (uniqueTplIds.length > 0) {
+      const fetched = await Promise.all(
+        uniqueTplIds.map((tid) => this.repo.findReportTemplateById(tid).catch(() => null))
       );
-      const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
-      let examTemplate = order.template || defaultTemplate;
-      if (res.exam?.reference_template_id) {
-        const linked = await this.repo
-          .findReportTemplateById(res.exam.reference_template_id)
-          .catch(() => null);
-        if (linked) examTemplate = linked;
-      }
-      const examPdfBuffer =
-        customExamBuf || buildOrderPdfBuffer(order, res.id, activeSignatures, examTemplate);
-      const uploadedExam = await uploadPdfToVercelBlob(
-        `laudos/${order.protocol_code}/exame-${examCode}-${res.id}.pdf`,
-        examPdfBuffer,
-        fallbackOrigin
-      );
-      examPdfs.push({ result_id: res.id, pdf_url: uploadedExam.url });
-
-      try {
-        await this.repo.updateExamResult(order.id, res.id, {
-          pdf_url: uploadedExam.url,
-        });
-      } catch {
-        // orderSnapshot apenas em memória local do frontend
-      }
+      uniqueTplIds.forEach((tid, idx) => {
+        if (fetched[idx]) linkedTemplateMap.set(tid, fetched[idx]);
+      });
     }
+
+    const examPdfs = await Promise.all(
+      resultsList.map(async (res) => {
+        const examCode = (res.exam?.code || (res as any).exam_code || 'EXM').replace(
+          /[^a-zA-Z0-9_-]/g,
+          ''
+        );
+        const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
+        const examTemplate =
+          (res.exam?.reference_template_id &&
+            linkedTemplateMap.get(res.exam.reference_template_id)) ||
+          order!.template ||
+          defaultTemplate;
+        const examPdfBuffer =
+          customExamBuf || buildOrderPdfBuffer(order!, res.id, activeSignatures, examTemplate);
+        const uploadedExam = await uploadPdfToVercelBlob(
+          `laudos/${order!.protocol_code}/exame-${examCode}-${res.id}.pdf`,
+          examPdfBuffer,
+          fallbackOrigin
+        );
+
+        try {
+          await this.repo.updateExamResult(order!.id, res.id, {
+            pdf_url: uploadedExam.url,
+          });
+        } catch {
+          // orderSnapshot apenas em memória local do frontend
+        }
+        return { result_id: res.id, pdf_url: uploadedExam.url };
+      })
+    );
 
     const customFullBuf = this.decodeValidatedPdfBase64(options?.pdf_base64);
     const fullTemplate = order.template || defaultTemplate;

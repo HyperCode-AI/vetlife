@@ -79,7 +79,6 @@ import { Signature, signaturesApi } from '../services/signaturesApi';
 import {
   downloadOrderPdf,
   downloadThermalLabelsPdf,
-  generateOrderPdfBlob,
   inferMaterialAndTube,
   printCollectionLabelsWindow,
   printFormattedReportWindow,
@@ -820,35 +819,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     }
   };
 
-  const MAX_CLIENT_PDF_BASE64_CHARS = 2_400_000;
-
   const publishOrderForSharing = async (ord: Order) => {
-    const hydrated = hydrateOrderForReport(ord);
-    let pdfBase64: string | undefined;
-    try {
-      const { base64 } = await generateOrderPdfBlob(
-        hydrated,
-        getActiveReportTemplate(hydrated),
-        signatures
-      );
-      if (base64 && base64.length <= MAX_CLIENT_PDF_BASE64_CHARS) {
-        pdfBase64 = base64;
-      }
-    } catch {
-      pdfBase64 = undefined;
-    }
-
-    let published: Awaited<ReturnType<typeof api.publishOrderPdf>>;
-    try {
-      published = await api.publishOrderPdf(ord, pdfBase64);
-    } catch (err) {
-      if (pdfBase64) {
-        // Retry without client PDF base64 (e.g., Vercel 4.5MB 413 limit) so backend native PDF publishes cleanly
-        published = await api.publishOrderPdf(ord, undefined);
-      } else {
-        throw err;
-      }
-    }
+    const published = await api.publishOrderPdf(ord);
     const pdfLink = published.pdf_url;
 
     setOrders((prev) =>
@@ -1776,66 +1748,13 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         templates.find((t) => t.id === selectedTemplateId) ||
         getActiveReportTemplate(currentOrder);
 
-      const hydratedSnapshot = hydrateOrderForReport(
-        {
-          ...currentOrder,
-          released_at: currentOrder.released_at || new Date().toISOString(),
-          template: activeTemplate || currentOrder.template,
-        },
-        {
-          resultId: currentId,
-          dynamicValues: cleanedDynamicValues,
-          richReportHtml: normalizedRich || '',
-          attachments,
-        }
-      );
-
-      const orderSnapshotForPdf: Order = {
-        ...hydratedSnapshot,
-        results: (hydratedSnapshot.results || []).map((r) =>
-          r.id === currentId
-            ? {
-                ...r,
-                reference_snapshot: resolvedRefSnapshot || r.reference_snapshot,
-                released_at: r.released_at || new Date().toISOString(),
-              }
-            : r
-        ),
-      };
-
-      let pdfBase64: string | undefined;
-      try {
-        const { base64 } = await generateOrderPdfBlob(orderSnapshotForPdf, activeTemplate, signatures);
-        if (base64 && base64.length <= MAX_CLIENT_PDF_BASE64_CHARS) {
-          pdfBase64 = base64;
-        }
-      } catch {
-        pdfBase64 = undefined;
-      }
-
       const templateIdToSend = activeTemplate?.id || selectedTemplateId;
-      let released: Order;
-      try {
-        released = await api.releaseOrderReport(
-          currentOrder.id,
-          templateIdToSend,
-          currentId,
-          pdfBase64
-        );
-      } catch (releaseErr) {
-        if (pdfBase64) {
-          // Retry without client PDF base64 (avoids Vercel 4.5MB 413 payload errors; backend builds native PDF)
-          console.warn('[VetLife] Retry releaseOrderReport sem pdf_base64 após falha:', releaseErr);
-          released = await api.releaseOrderReport(
-            currentOrder.id,
-            templateIdToSend,
-            currentId,
-            undefined
-          );
-        } else {
-          throw releaseErr;
-        }
-      }
+      // Backend generates the crisp native vector PDF directly (~40KB, <50ms), avoiding slow html2canvas/413/504 timeouts
+      const released = await api.releaseOrderReport(
+        currentOrder.id,
+        templateIdToSend,
+        currentId
+      );
 
       await loadAllData();
 

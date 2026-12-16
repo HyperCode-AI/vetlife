@@ -1861,14 +1861,20 @@ function extractErrorMessage(errBody: any, fallback: string, status?: number): s
       return 'Acesso negado. Você não tem permissão para realizar esta ação.';
     case 404:
       return 'Registro ou recurso não encontrado no servidor.';
+    case 408:
+      return 'Tempo limite excedido ao comunicar com o servidor (HTTP 408). Tente novamente.';
     case 409:
       return 'Conflito de dados: já existe um registro com estas informações.';
+    case 413:
+      return 'O conteúdo enviado excedeu o tamanho máximo permitido (HTTP 413).';
     case 500:
     case 502:
     case 503:
-      return 'Erro interno no servidor. Tente novamente em instantes.';
+      return `Erro interno no servidor (HTTP ${status}). Tente novamente em instantes.`;
+    case 504:
+      return 'O servidor demorou para responder (HTTP 504). Tente novamente em instantes.';
     default:
-      return fallback;
+      return status ? `${fallback} (HTTP ${status})` : fallback;
   }
 }
 

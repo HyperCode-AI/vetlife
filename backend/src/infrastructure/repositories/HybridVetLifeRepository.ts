@@ -1929,11 +1929,126 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     return orders;
   }
 
+  private async hydrateSingleSupabaseOrder(
+    sb: NonNullable<ReturnType<typeof getSupabaseClient>>,
+    ord: Order
+  ): Promise<Order> {
+    const [
+      { data: rawResults },
+      { data: rawPatient },
+      { data: rawVet },
+      priceTableRes,
+      exams,
+      allRefs,
+      templates,
+      activeSignatures,
+    ] = await Promise.all([
+      sb.from('exam_results').select('*').eq('order_id', ord.id),
+      sb.from('patients').select('*').eq('id', ord.patient_id).maybeSingle(),
+      sb.from('vets').select('*').eq('id', ord.vet_id).maybeSingle(),
+      ord.price_table_id
+        ? sb.from('price_tables').select('id, name').eq('id', ord.price_table_id).maybeSingle()
+        : Promise.resolve({ data: null }),
+      this.listExams(),
+      this.listExamReferences(),
+      this.listReportTemplates(),
+      this.listSignatures(true).catch(() => [] as Signature[]),
+    ]);
+
+    const patient = rawPatient
+      ? this.referenceResolver.enrichPatientWithAge(rawPatient as Patient)
+      : undefined;
+    const vet = (rawVet as Vet) || undefined;
+    const examMap = new Map(exams.map((e) => [e.id, e]));
+    const tplMap = new Map(templates.map((t) => [t.id, t]));
+    const defaultTpl = templates.find((t) => t.is_default) || templates[0];
+    let resolvedOrderTemplate: ReportTemplate | undefined;
+
+    const results = ((rawResults || []) as ExamResult[]).map((r) => {
+      const exam = examMap.get(r.exam_id);
+      const matchedRefs =
+        exam && patient
+          ? this.referenceResolver.resolveReferencesForPatient(
+              allRefs,
+              exam.id,
+              patient.species,
+              patient.gender,
+              patient.age_days || 365,
+              { inputFields: exam.input_fields, allExams: exams }
+            )
+          : [];
+      const refSnapshot =
+        r.reference_snapshot || this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
+      const tpl = (exam?.reference_template_id && tplMap.get(exam.reference_template_id)) || defaultTpl;
+      if (!resolvedOrderTemplate && tpl) {
+        resolvedOrderTemplate = tpl;
+      }
+      const resolvedRichHtml =
+        r.rich_report_html ??
+        (typeof r.dynamic_content?.__rich_report_html__ === 'string'
+          ? r.dynamic_content.__rich_report_html__
+          : null);
+      const enrichedResult: ExamResult = {
+        ...r,
+        rich_report_html: resolvedRichHtml,
+        applied_price: Number(r.applied_price),
+        reference_snapshot: refSnapshot,
+        exam,
+        matched_references: matchedRefs,
+      };
+      if (tpl && patient && vet && exam) {
+        enrichedResult.rendered_html = this.reportRenderer.renderExamResultHtml({
+          template: tpl,
+          order: ord,
+          patient,
+          vet,
+          exam,
+          result: enrichedResult,
+          signatures: activeSignatures,
+        });
+      }
+      return enrichedResult;
+    });
+
+    return {
+      ...ord,
+      total_amount: Number(ord.total_amount),
+      price_table_name:
+        ord.price_table_name || (priceTableRes?.data as any)?.name || 'Tabela Geral VetLife 2026',
+      patient,
+      vet,
+      results,
+      template: resolvedOrderTemplate || defaultTpl,
+    };
+  }
+
   public async findOrderById(id: string): Promise<Order | null> {
     const sb = getSupabaseClient();
     if (sb) {
-      const all = await this.listOrders();
-      return all.find((o) => o.id === id || o.protocol_code === id) || null;
+      const trimmed = String(id || '').trim();
+      if (!trimmed) return null;
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
+      let rawOrder: Order | null = null;
+      if (isUuid) {
+        const { data } = await sb
+          .from('orders')
+          .select('*')
+          .eq('id', trimmed)
+          .is('deleted_at', null)
+          .maybeSingle();
+        rawOrder = (data as Order) || null;
+      }
+      if (!rawOrder) {
+        const { data } = await sb
+          .from('orders')
+          .select('*')
+          .ilike('protocol_code', trimmed)
+          .is('deleted_at', null)
+          .maybeSingle();
+        rawOrder = (data as Order) || null;
+      }
+      if (!rawOrder) return null;
+      return this.hydrateSingleSupabaseOrder(sb, rawOrder);
     }
     const order = this.state.orders.find(
       (o) => !o.deleted_at && (o.id === id || o.protocol_code === id)
@@ -1945,8 +2060,15 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     const normalized = protocolCode.trim().toUpperCase();
     const sb = getSupabaseClient();
     if (sb) {
-      const all = await this.listOrders();
-      return all.find((o) => o.protocol_code.trim().toUpperCase() === normalized) || null;
+      if (!normalized) return null;
+      const { data } = await sb
+        .from('orders')
+        .select('*')
+        .ilike('protocol_code', normalized)
+        .is('deleted_at', null)
+        .maybeSingle();
+      if (!data) return null;
+      return this.hydrateSingleSupabaseOrder(sb, data as Order);
     }
     const order = this.state.orders.find(
       (o) => !o.deleted_at && o.protocol_code.trim().toUpperCase() === normalized

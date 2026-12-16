@@ -1872,6 +1872,8 @@ export async function uploadPdfToVercelBlob(
   const cleanPath = pathname.replace(/^\/+/, '');
 
   if (token) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
       const res = await fetch(`https://blob.vercel-storage.com/${encodeURI(cleanPath)}`, {
         method: 'PUT',
@@ -1884,6 +1886,7 @@ export async function uploadPdfToVercelBlob(
           'x-cache-control-max-age': '0',
         },
         body: new Uint8Array(pdfBuffer),
+        signal: controller.signal,
       });
 
       if (res.ok) {
@@ -1895,7 +1898,9 @@ export async function uploadPdfToVercelBlob(
         };
       }
     } catch {
-      // Fallback seguro para armazenamento local da API em caso de indisponibilidade do Blob
+      // Fallback seguro para armazenamento local da API em caso de indisponibilidade/timeout do Blob
+    } finally {
+      clearTimeout(timer);
     }
   }
 
