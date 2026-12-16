@@ -530,15 +530,17 @@ export class OrderAndRoutineUseCases {
     }
 
     const nowIso = new Date().toISOString();
-    const activeSignatures = await this.repo.listSignatures(true);
+    const activeSignatures = await this.repo.listSignatures(true).catch(() => []);
     const defaultTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'
         ? options.exam_pdfs_base64
         : undefined;
 
+    let releasedCount = 0;
     for (const res of order.results || []) {
-      if (resultId && res.id !== resultId) continue;
+      if (resultId && res.id !== resultId && res.exam_id !== resultId) continue;
+      releasedCount++;
       const examCode = (res.exam?.code || 'EXM').replace(/[^a-zA-Z0-9_-]/g, '');
       const customExamBuf = this.decodeValidatedPdfBase64(examPdfsMap?.[res.id]);
       let examTemplate = order.template || defaultTemplate;
@@ -560,6 +562,12 @@ export class OrderAndRoutineUseCases {
         released_by: releasedByUserId || 'usr-biomed-001',
         pdf_url: uploadedExam.url,
       });
+    }
+
+    if (resultId && releasedCount === 0) {
+      throw new NotFoundError(
+        `Exame '${resultId}' não encontrado no atendimento '${order.protocol_code}'.`
+      );
     }
 
     const refreshed = await this.getOrderById(order.id);
@@ -610,7 +618,7 @@ export class OrderAndRoutineUseCases {
       throw new NotFoundError(`Atendimento '${orderId}' não encontrado.`);
     }
 
-    const activeSignatures = await this.repo.listSignatures(true);
+    const activeSignatures = await this.repo.listSignatures(true).catch(() => []);
     const defaultTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
     const examPdfsMap =
       options?.exam_pdfs_base64 && typeof options.exam_pdfs_base64 === 'object'

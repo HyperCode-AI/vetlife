@@ -611,10 +611,40 @@ export function resolveSideBySideReference(
     return '—';
   }
 
-  const segments = raw
-    .split(/\||;|\n/)
+function splitReferenceIntoSegments(raw: string): string[] {
+  const isEmpty = (val: string) => {
+    const t = val.trim();
+    return !t || /^[\s\-–—:._|·•,]+$/.test(t);
+  };
+
+  const primaryPieces = raw
+    .split(/\||;|\n|•/)
     .map((s) => s.trim())
-    .filter((s) => !isEmptyValue(s));
+    .filter((s) => !isEmpty(s));
+
+  const segments: string[] = [];
+  for (const piece of primaryPieces) {
+    // Split inline multi-parameter pairs on the same line (e.g. "Ureia: 21-60 mg/dL Creatinina: 0,5-1,5 mg/dL")
+    const colonLabels = piece.match(/[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\s-]{1,34}:(?=\s)/g);
+    if (colonLabels && colonLabels.length >= 2) {
+      const splitInline = piece
+        .replace(
+          /(?<=[0-9%³²µLlgdm),])\s*,?\s+(?!(?:U\/L|UI\/L|m?g\/d?L|g\/L|fL|pg|mEq\/L|mmol\/L|ng\/mL|µg\/dL|ug\/dL|milh[oõ]es(?:\/mm[³3]|\/µL)?)\b)(?=[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\- ]{1,34}:\s)/gi,
+          '\n'
+        )
+        .split('\n')
+        .map((s) => s.replace(/,\s*$/, '').trim())
+        .filter((s) => !isEmpty(s));
+      segments.push(...splitInline);
+    } else {
+      segments.push(piece);
+    }
+  }
+
+  return segments;
+}
+
+  const segments = splitReferenceIntoSegments(raw);
 
   if (segments.length === 0) {
     return '—';

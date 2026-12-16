@@ -5,6 +5,7 @@ import {
   Clock,
   FileDown,
   FileText,
+  Loader2,
   Mail,
   MessageCircle,
   Paperclip,
@@ -61,6 +62,7 @@ export interface LaudoEditorPanelProps {
   onFileUploadAttachment: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onSaveDraft: () => Promise<void> | void;
   onReleaseReport: (options?: { advanceToNext?: boolean }) => Promise<void> | void;
+  isReleasing?: boolean;
   onDownloadPdf: () => void;
   onPrintReport: () => void;
   onSendWhatsApp: () => void;
@@ -150,6 +152,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
   onFileUploadAttachment,
   onSaveDraft,
   onReleaseReport,
+  isReleasing = false,
   onDownloadPdf,
   onPrintReport,
   onSendWhatsApp,
@@ -980,17 +983,23 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
             <>
               <button
                 type="button"
+                disabled={isReleasing}
                 onClick={() => onReleaseReport({ advanceToNext: true })}
-                className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 hover:opacity-95 transition cursor-pointer"
+                className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 hover:opacity-95 disabled:opacity-60 disabled:cursor-wait transition cursor-pointer"
               >
-                <Send className="w-3.5 h-3.5 shrink-0" />
-                <span>Concluir e Lançar Próximo Exame</span>
-                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                {isReleasing ? (
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{isReleasing ? 'Finalizando...' : 'Concluir e Lançar Próximo Exame'}</span>
+                {!isReleasing && <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
               </button>
               <button
                 type="button"
+                disabled={isReleasing}
                 onClick={() => onReleaseReport({ advanceToNext: false })}
-                className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] text-[12px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] disabled:opacity-60 disabled:cursor-wait text-[#1d1d1f] text-[12px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>Concluir Exame e Voltar</span>
@@ -999,14 +1008,21 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
           ) : (
             <button
               type="button"
+              disabled={isReleasing}
               onClick={() => onReleaseReport({ advanceToNext: false })}
-              className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 hover:opacity-95 transition cursor-pointer"
+              className="w-full sm:w-auto justify-center px-4 py-2.5 sm:py-2 rounded-[980px] bg-[#0071e3] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 hover:opacity-95 disabled:opacity-60 disabled:cursor-wait transition cursor-pointer"
             >
-              <Send className="w-3.5 h-3.5 shrink-0" />
+              {isReleasing ? (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5 shrink-0" />
+              )}
               <span>
-                {allResults.length > 1
-                  ? 'Finalizar Último Exame e Concluir Atendimento'
-                  : 'Finalizar e Concluir Atendimento'}
+                {isReleasing
+                  ? 'Finalizando atendimento...'
+                  : allResults.length > 1
+                    ? 'Finalizar Último Exame e Concluir Atendimento'
+                    : 'Finalizar e Concluir Atendimento'}
               </span>
             </button>
           )}

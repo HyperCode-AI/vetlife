@@ -272,6 +272,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [richReportHtml, setRichReportHtml] = useState<string>('');
   const [attachments, setAttachments] = useState<ExamAttachment[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('tpl-default-01');
+  const [isReleasingReport, setIsReleasingReport] = useState<boolean>(false);
 
   const [editingExamId, setEditingExamId] = useState<string | null>(null);
   const [examSearchQuery, setExamSearchQuery] = useState<string>('');
@@ -819,6 +820,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     }
   };
 
+  const MAX_CLIENT_PDF_BASE64_CHARS = 2_400_000;
+
   const publishOrderForSharing = async (ord: Order) => {
     const hydrated = hydrateOrderForReport(ord);
     let pdfBase64: string | undefined;
@@ -828,12 +831,24 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         getActiveReportTemplate(hydrated),
         signatures
       );
-      pdfBase64 = base64;
+      if (base64 && base64.length <= MAX_CLIENT_PDF_BASE64_CHARS) {
+        pdfBase64 = base64;
+      }
     } catch {
       pdfBase64 = undefined;
     }
 
-    const published = await api.publishOrderPdf(ord, pdfBase64);
+    let published: Awaited<ReturnType<typeof api.publishOrderPdf>>;
+    try {
+      published = await api.publishOrderPdf(ord, pdfBase64);
+    } catch (err) {
+      if (pdfBase64) {
+        // Retry without client PDF base64 (e.g., Vercel 4.5MB 413 limit) so backend native PDF publishes cleanly
+        published = await api.publishOrderPdf(ord, undefined);
+      } else {
+        throw err;
+      }
+    }
     const pdfLink = published.pdf_url;
 
     setOrders((prev) =>
@@ -1719,116 +1734,151 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
   const handleSaveResultDraft = async () => {
     if (!currentOrder || !currentResultItem) return;
-    const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
-    await api.saveExamResult(currentOrder.id, currentResultItem.id, {
-      dynamic_content: sanitizeDynamicContent(dynamicValues),
-      rich_report_html: normalizedRich,
-      attachments,
-      reference_snapshot:
-        matchedRefForCurrentResult?.reference_text_content ||
-        currentResultItem.reference_snapshot,
-    });
-    await loadAllData();
-    showToast(`Parâmetros de ${currentResultItem.exam_code || currentExamMeta?.code || 'exame'} salvos com sucesso!`);
+    try {
+      const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
+      await api.saveExamResult(currentOrder.id, currentResultItem.id, {
+        dynamic_content: sanitizeDynamicContent(dynamicValues),
+        rich_report_html: normalizedRich,
+        attachments,
+        reference_snapshot:
+          matchedRefForCurrentResult?.reference_text_content ||
+          currentResultItem.reference_snapshot,
+      });
+      await loadAllData();
+      showToast(`Parâmetros de ${currentResultItem.exam_code || currentExamMeta?.code || 'exame'} salvos com sucesso!`);
+    } catch (err: any) {
+      console.error('[VetLife] Falha ao salvar rascunho do exame:', err);
+      showToast(err?.message || 'Não foi possível salvar o rascunho. Tente novamente.');
+    }
   };
 
   const handleReleaseReport = async (options?: { advanceToNext?: boolean }) => {
-    if (!currentOrder) return;
-    const currentId = currentResultItem?.id;
-    const cleanedDynamicValues = sanitizeDynamicContent(dynamicValues);
-    const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
-    const resolvedRefSnapshot =
-      matchedRefForCurrentResult?.reference_text_content ||
-      currentResultItem?.reference_snapshot;
-
-    if (currentResultItem) {
-      await api.saveExamResult(currentOrder.id, currentResultItem.id, {
-        dynamic_content: cleanedDynamicValues,
-        rich_report_html: normalizedRich,
-        attachments,
-        reference_snapshot: resolvedRefSnapshot,
-      });
-    }
-
-    const activeTemplate =
-      templates.find((t) => t.id === selectedTemplateId) ||
-      getActiveReportTemplate(currentOrder);
-
-    const hydratedSnapshot = hydrateOrderForReport(
-      {
-        ...currentOrder,
-        released_at: currentOrder.released_at || new Date().toISOString(),
-        template: activeTemplate || currentOrder.template,
-      },
-      {
-        resultId: currentId,
-        dynamicValues: cleanedDynamicValues,
-        richReportHtml: normalizedRich || '',
-        attachments,
-      }
-    );
-
-    const orderSnapshotForPdf: Order = {
-      ...hydratedSnapshot,
-      results: (hydratedSnapshot.results || []).map((r) =>
-        r.id === currentId
-          ? {
-              ...r,
-              reference_snapshot: resolvedRefSnapshot || r.reference_snapshot,
-              released_at: r.released_at || new Date().toISOString(),
-            }
-          : r
-      ),
-    };
-
-    let pdfBase64: string | undefined;
+    if (!currentOrder || isReleasingReport) return;
+    setIsReleasingReport(true);
     try {
-      const { base64 } = await generateOrderPdfBlob(orderSnapshotForPdf, activeTemplate, signatures);
-      pdfBase64 = base64;
-    } catch {
-      pdfBase64 = undefined;
-    }
+      const currentId = currentResultItem?.id;
+      const cleanedDynamicValues = sanitizeDynamicContent(dynamicValues);
+      const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
+      const resolvedRefSnapshot =
+        matchedRefForCurrentResult?.reference_text_content ||
+        currentResultItem?.reference_snapshot;
 
-    const released = await api.releaseOrderReport(
-      currentOrder.id,
-      activeTemplate?.id || selectedTemplateId,
-      currentId,
-      pdfBase64
-    );
-    await loadAllData();
+      if (currentResultItem) {
+        await api.saveExamResult(currentOrder.id, currentResultItem.id, {
+          dynamic_content: cleanedDynamicValues,
+          rich_report_html: normalizedRich,
+          attachments,
+          reference_snapshot: resolvedRefSnapshot,
+        });
+      }
 
-    const releasedResults = released.results || [];
-    const nextPending = releasedResults.find(
-      (r) => r.id !== currentId && !r.released_at
-    );
+      const activeTemplate =
+        templates.find((t) => t.id === selectedTemplateId) ||
+        getActiveReportTemplate(currentOrder);
 
-    if (options?.advanceToNext && nextPending) {
-      setSelectedOrderId(released.id);
-      setSelectedResultId(nextPending.id);
-      const nextCleanDyn: Record<string, any> = {};
-      Object.entries(nextPending.dynamic_content || {}).forEach(([k, v]) => {
-        if (!k.startsWith('__')) nextCleanDyn[k] = v;
-      });
-      setDynamicValues(nextCleanDyn);
-      setRichReportHtml(resolveInitialRichHtml(nextPending));
-      setAttachments(nextPending.attachments || []);
-      const nextMeta = getOrderResultMeta(nextPending);
-      const remainingCount = releasedResults.filter((r) => !r.released_at).length;
-      showToast(
-        `Exame concluído! Carregado próximo exame: [${nextMeta.code}] ${nextMeta.name} (${remainingCount} restante${remainingCount > 1 ? 's' : ''}).`
+      const hydratedSnapshot = hydrateOrderForReport(
+        {
+          ...currentOrder,
+          released_at: currentOrder.released_at || new Date().toISOString(),
+          template: activeTemplate || currentOrder.template,
+        },
+        {
+          resultId: currentId,
+          dynamicValues: cleanedDynamicValues,
+          richReportHtml: normalizedRich || '',
+          attachments,
+        }
       );
-      return;
-    }
 
-    showToast(
-      released.status === 'concluido'
-        ? `Todos os exames finalizados! Atendimento ${released.protocol_code} concluído e laudo liberado.`
-        : `Exame liberado! O atendimento ${released.protocol_code} segue Em Análise até todos os exames serem concluídos.`
-    );
-    if (navHistory.length > 0) {
-      handleGoBack();
-    } else {
-      setLaunchSubView('list');
+      const orderSnapshotForPdf: Order = {
+        ...hydratedSnapshot,
+        results: (hydratedSnapshot.results || []).map((r) =>
+          r.id === currentId
+            ? {
+                ...r,
+                reference_snapshot: resolvedRefSnapshot || r.reference_snapshot,
+                released_at: r.released_at || new Date().toISOString(),
+              }
+            : r
+        ),
+      };
+
+      let pdfBase64: string | undefined;
+      try {
+        const { base64 } = await generateOrderPdfBlob(orderSnapshotForPdf, activeTemplate, signatures);
+        if (base64 && base64.length <= MAX_CLIENT_PDF_BASE64_CHARS) {
+          pdfBase64 = base64;
+        }
+      } catch {
+        pdfBase64 = undefined;
+      }
+
+      const templateIdToSend = activeTemplate?.id || selectedTemplateId;
+      let released: Order;
+      try {
+        released = await api.releaseOrderReport(
+          currentOrder.id,
+          templateIdToSend,
+          currentId,
+          pdfBase64
+        );
+      } catch (releaseErr) {
+        if (pdfBase64) {
+          // Retry without client PDF base64 (avoids Vercel 4.5MB 413 payload errors; backend builds native PDF)
+          console.warn('[VetLife] Retry releaseOrderReport sem pdf_base64 após falha:', releaseErr);
+          released = await api.releaseOrderReport(
+            currentOrder.id,
+            templateIdToSend,
+            currentId,
+            undefined
+          );
+        } else {
+          throw releaseErr;
+        }
+      }
+
+      await loadAllData();
+
+      const releasedResults = released.results || [];
+      const nextPending = releasedResults.find(
+        (r) => r.id !== currentId && !r.released_at
+      );
+
+      if (options?.advanceToNext && nextPending) {
+        setSelectedOrderId(released.id);
+        setSelectedResultId(nextPending.id);
+        const nextCleanDyn: Record<string, any> = {};
+        Object.entries(nextPending.dynamic_content || {}).forEach(([k, v]) => {
+          if (!k.startsWith('__')) nextCleanDyn[k] = v;
+        });
+        setDynamicValues(nextCleanDyn);
+        setRichReportHtml(resolveInitialRichHtml(nextPending));
+        setAttachments(nextPending.attachments || []);
+        const nextMeta = getOrderResultMeta(nextPending);
+        const remainingCount = releasedResults.filter((r) => !r.released_at).length;
+        showToast(
+          `Exame concluído! Carregado próximo exame: [${nextMeta.code}] ${nextMeta.name} (${remainingCount} restante${remainingCount > 1 ? 's' : ''}).`
+        );
+        return;
+      }
+
+      showToast(
+        released.status === 'concluido'
+          ? `Todos os exames finalizados! Atendimento ${released.protocol_code} concluído e laudo liberado.`
+          : `Exame liberado! O atendimento ${released.protocol_code} segue Em Análise até todos os exames serem concluídos.`
+      );
+      if (navHistory.length > 0) {
+        handleGoBack();
+      } else {
+        setLaunchSubView('list');
+      }
+    } catch (err: any) {
+      console.error('[VetLife] Falha ao finalizar/liberar atendimento:', err);
+      showToast(
+        err?.message || 'Não foi possível finalizar o atendimento. Tente novamente em instantes.'
+      );
+    } finally {
+      setIsReleasingReport(false);
     }
   };
 
@@ -5483,6 +5533,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           onFileUploadAttachment={handleFileUploadAttachment}
           onSaveDraft={handleSaveResultDraft}
           onReleaseReport={handleReleaseReport}
+          isReleasing={isReleasingReport}
           onDownloadPdf={() => {
             const activeTpl =
               templates.find((t) => t.id === selectedTemplateId) ||

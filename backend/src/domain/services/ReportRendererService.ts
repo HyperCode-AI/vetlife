@@ -439,6 +439,41 @@ function splitSegmentHeaderAndValue(seg: string): { header: string; value: strin
  * com o resultado obtido, sem jamais vazar o bloco inteiro em campos não casados
  * ou campos descritivos/observação.
  */
+/**
+ * Expande um segmento de referência que contenha múltiplos pares "Parâmetro: valor"
+ * na mesma linha (separados por "|", ";", "•", vírgula ou espaço) em linhas individuais,
+ * preservando cabeçalhos entre colchetes "[...]" intactos.
+ */
+export function expandInlineReferenceSegments(rawLine: string): string[] {
+  const trimmed = String(rawLine || '').trim();
+  if (!trimmed) return [];
+  if (/^\[[^\]]+\]$/.test(trimmed)) {
+    return [trimmed];
+  }
+  const byDelims = trimmed
+    .split(/\||;|\r?\n|•/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const expanded: string[] = [];
+  for (const seg of byDelims) {
+    if (/^\[[^\]]+\]$/.test(seg)) {
+      expanded.push(seg);
+      continue;
+    }
+    const splitInline = seg
+      .replace(
+        /(?:,\s*|(?<=(?:\d|%|\/(?:dL|L|uL|µL|mL|mm3|mm³)|fL|pg|\)))\s+)([A-ZÀ-Ý][A-Za-zÀ-ÿ0-9./()%\-\s]{1,42}:)(?=\s*(?:\d|[<>≤≥]|ate|até|menor|maior|nao|não|negativo|ausente))/g,
+        '\n$1'
+      )
+      .split('\n')
+      .map((s) => s.trim().replace(/,+$/, '').trim())
+      .filter(Boolean);
+    expanded.push(...splitInline);
+  }
+  return expanded;
+}
+
 export function resolveSideBySideReference(
   fieldName: string,
   fieldLabel: string,
@@ -459,7 +494,8 @@ export function resolveSideBySideReference(
       const content = sanitizeReferenceText(String(ref?.reference_text_content || ''));
       if (!paramName || !content) continue;
       // Só trata como referência individual direta quando o conteúdo não é um bloco multi-parâmetro
-      const isMultiSegment = /[|\n;]/.test(content);
+      const isMultiSegment =
+        /[|\n;•]/.test(content) || expandInlineReferenceSegments(content).length > 1;
       if (isMultiSegment) continue;
 
       const score = scoreHeaderMatch(fieldName, fieldLabel, paramName);
@@ -484,10 +520,7 @@ export function resolveSideBySideReference(
 
   if (!raw || /^valores de refer[eê]ncia padr[aã]o\b/i.test(raw)) return '—';
 
-  const segments = raw
-    .split(/\||;|\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const segments = expandInlineReferenceSegments(raw);
 
   if (segments.length === 0) {
     return '—';
@@ -531,8 +564,8 @@ export function resolveSideBySideReference(
 }
 
 /**
- * Converte valores de referência separados por "|" ou quebras de linha em linhas HTML (<br/>),
- * preservando cabeçalhos entre colchetes [...] em linha própria.
+ * Converte valores de referência separados por "|", ";", "•", quebras de linha ou múltiplos
+ * pares "Parâmetro: valor" inline em linhas HTML (<br/>), preservando cabeçalhos [...] em linha própria.
  */
 export function formatReferenceLinesHtml(raw: string): string {
   const withoutControls = stripFormControlsToText(String(raw || ''));
@@ -551,13 +584,15 @@ export function formatReferenceLinesHtml(raw: string): string {
       .map((part) => part.replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .join(' • ');
-    return cleanedInner ? `[${cleanedInner}]\n` : '';
+    return cleanedInner ? `\n[${cleanedInner}]\n` : '';
   });
 
-  const lines = normalized
-    .split(/\||\r?\n/)
-    .map((segment) => segment.replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
+  const lines: string[] = [];
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    lines.push(...expandInlineReferenceSegments(cleaned));
+  }
 
   if (lines.length === 0) return '—';
 

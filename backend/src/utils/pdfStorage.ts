@@ -3,6 +3,7 @@ import { Invoice, Order, ReportTemplate, SampleLabel, Signature } from '../domai
 import {
   buildHemogramaAndExtraSections,
   decodeHtmlEntities,
+  expandInlineReferenceSegments,
   isHemogramaStructuredExam,
   isMaterialOrMethodKey,
   resolveExamReportMaterialAndMethod,
@@ -514,13 +515,18 @@ function splitPipeReferenceLines(
       .map((part) => part.replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .join(' - ');
-    return cleanedInner ? `[${cleanedInner}]\n` : '';
+    return cleanedInner ? `\n[${cleanedInner}]\n` : '';
   });
 
-  const segments = normalized
-    .split(/\s*\|\s*|\r?\n/)
-    .map((s) => toPlainAsciiPdf(s))
-    .filter((s) => s.length > 0 && !/^[-_.:|]+$/.test(s));
+  const segments: string[] = [];
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    for (const seg of expandInlineReferenceSegments(rawLine)) {
+      const cleaned = toPlainAsciiPdf(seg);
+      if (cleaned.length > 0 && !/^[-_.:|]+$/.test(cleaned)) {
+        segments.push(cleaned);
+      }
+    }
+  }
 
   if (segments.length === 0) {
     return ['-'];
@@ -1866,26 +1872,30 @@ export async function uploadPdfToVercelBlob(
   const cleanPath = pathname.replace(/^\/+/, '');
 
   if (token) {
-    const res = await fetch(`https://blob.vercel-storage.com/${encodeURI(cleanPath)}`, {
-      method: 'PUT',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'x-api-version': '7',
-        'x-content-type': 'application/pdf',
-        'x-add-random-suffix': '0',
-        'x-allow-overwrite': '1',
-        'x-cache-control-max-age': '0',
-      },
-      body: new Uint8Array(pdfBuffer),
-    });
+    try {
+      const res = await fetch(`https://blob.vercel-storage.com/${encodeURI(cleanPath)}`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'x-api-version': '7',
+          'x-content-type': 'application/pdf',
+          'x-add-random-suffix': '0',
+          'x-allow-overwrite': '1',
+          'x-cache-control-max-age': '0',
+        },
+        body: new Uint8Array(pdfBuffer),
+      });
 
-    if (res.ok) {
-      const data = (await res.json()) as { url: string; pathname: string };
-      return {
-        url: data.url,
-        pathname: data.pathname || cleanPath,
-        storage: 'vercel-blob',
-      };
+      if (res.ok) {
+        const data = (await res.json()) as { url: string; pathname: string };
+        return {
+          url: data.url,
+          pathname: data.pathname || cleanPath,
+          storage: 'vercel-blob',
+        };
+      }
+    } catch {
+      // Fallback seguro para armazenamento local da API em caso de indisponibilidade do Blob
     }
   }
 

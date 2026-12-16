@@ -14,6 +14,8 @@ import {
 import {
   ReportRendererService,
   buildSignaturesBlockHtml,
+  expandInlineReferenceSegments,
+  formatReferenceLinesHtml,
   isHemogramaStructuredExam,
   normalizePatientIdentificationOrder,
   resolveExamReportMaterialAndMethod,
@@ -2164,7 +2166,130 @@ async function runCrudUnitTests(): Promise<void> {
     console.log('✅ [21/21] Unit Test: sanitizeReferenceText, Material/Método em rich_text sem duplicação e fallback genérico');
   }
 
-  console.log('\n🎉 TODOS OS 21 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 22. ROUND 10: Check Up 1 (000) referências bioquímicas inline (uma por linha)
+  //     + robustez de releaseOrderReport (sem pdf_base64, resultId por id/exam_id, 404 se inválido)
+  // =========================================================================
+  {
+    // 22a. Referências bioquímicas coladas na mesma linha (vírgula, •, ; ou espaço)
+    const inlineCommaRef =
+      '[Canino | Sexo: Ambos | Idade: 0 a 9125 dias] ALT: 10 a 109 U/L, Fosfatase Alcalina: 20 a 156 U/L, Ureia: 21 a 60 mg/dL, Creatinina: 0,5 a 1,5 mg/dL';
+    assert.strictEqual(
+      resolveSideBySideReference('ureia', 'Ureia', inlineCommaRef),
+      '21 a 60 mg/dL',
+      'Ureia em referência inline por vírgula deve extrair apenas sua faixa'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('creatinina', 'Creatinina', inlineCommaRef),
+      '0,5 a 1,5 mg/dL',
+      'Creatinina em referência inline por vírgula deve extrair apenas sua faixa'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('alt_tgp', 'ALT/TGP', inlineCommaRef),
+      '10 a 109 U/L',
+      'ALT em referência inline por vírgula deve extrair apenas sua faixa'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('fosfatase_alcalina', 'Fosfatase Alcalina', inlineCommaRef),
+      '20 a 156 U/L',
+      'Fosfatase Alcalina em referência inline por vírgula deve extrair apenas sua faixa'
+    );
+
+    const inlineBulletRef =
+      'Ureia: 21 - 60 mg/dL • Creatinina: 0,5 - 1,5 mg/dL • ALT: 21 - 102 U/L';
+    assert.strictEqual(
+      resolveSideBySideReference('ureia', 'Ureia', inlineBulletRef),
+      '21 - 60 mg/dL',
+      'Ureia separada por bullet (•) deve extrair apenas sua faixa'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('creatinina', 'Creatinina', inlineBulletRef),
+      '0,5 - 1,5 mg/dL',
+      'Creatinina separada por bullet (•) deve extrair apenas sua faixa'
+    );
+
+    const inlineSpaceRef =
+      'Ureia: 21 a 60 mg/dL Creatinina: 0,5 a 1,5 mg/dL ALT: 10 a 109 U/L';
+    assert.deepStrictEqual(
+      expandInlineReferenceSegments(inlineSpaceRef),
+      ['Ureia: 21 a 60 mg/dL', 'Creatinina: 0,5 a 1,5 mg/dL', 'ALT: 10 a 109 U/L'],
+      'expandInlineReferenceSegments deve separar pares Parâmetro: valor escritos juntos na mesma linha'
+    );
+
+    // 22b. formatReferenceLinesHtml deve quebrar cada bioquímica em uma linha (<br/>) mantendo cabeçalho [...] intacto
+    const formattedInlineHtml = formatReferenceLinesHtml(inlineCommaRef);
+    const htmlLines = formattedInlineHtml.split('<br/>');
+    assert.strictEqual(
+      htmlLines.length,
+      5,
+      'formatReferenceLinesHtml deve gerar 1 linha de cabeçalho [...] + 4 linhas bioquímicas individuais'
+    );
+    assert.ok(
+      htmlLines[0].startsWith('[Canino') && htmlLines[0].endsWith(']'),
+      'Cabeçalho [...] deve permanecer intacto na própria linha'
+    );
+    assert.strictEqual(htmlLines[1], 'ALT: 10 a 109 U/L');
+    assert.strictEqual(htmlLines[2], 'Fosfatase Alcalina: 20 a 156 U/L');
+    assert.strictEqual(htmlLines[3], 'Ureia: 21 a 60 mg/dL');
+    assert.strictEqual(htmlLines[4], 'Creatinina: 0,5 a 1,5 mg/dL');
+
+    // 22c. releaseOrderReport: conclui pedido sem pdf_base64, aceita resultId por res.id ou res.exam_id e lança 404 para resultId inválido
+    const allOrdersForRelease = await orderUC.listOrders();
+    const allExamsForRelease = await examUC.listExams();
+    const targetVetId = allOrdersForRelease[0]?.vet_id || 'vet-001';
+    const targetPatientId = allOrdersForRelease[0]?.patient_id || 'pat-001';
+    const targetExam = allExamsForRelease[0];
+
+    const newOrderForRelease = await orderUC.createOrder({
+      vet_id: targetVetId,
+      patient_id: targetPatientId,
+      exam_ids: [targetExam.id],
+      notes: 'Teste Round 10 releaseOrderReport',
+    });
+    const createdRes = newOrderForRelease.results![0];
+
+    // Salva resultado -> em_analise
+    await orderUC.saveExamResult(newOrderForRelease.id, createdRes.id, {
+      dynamic_content: { resultado: 'Normal' },
+    });
+    const afterSave = await orderUC.getOrderById(newOrderForRelease.id);
+    assert.strictEqual(afterSave.status, 'em_analise', 'Após salvar resultado, pedido deve ficar em_analise');
+
+    // resultId inválido deve lançar NotFoundError (não falhar silenciosamente)
+    let invalidResultThrew = false;
+    try {
+      await orderUC.releaseOrderReport(
+        newOrderForRelease.id,
+        'usr-biomed-001',
+        undefined,
+        'id-inexistente-999'
+      );
+    } catch (err: any) {
+      invalidResultThrew = err?.statusCode === 404 || /não encontrado/i.test(String(err?.message || ''));
+    }
+    assert.strictEqual(invalidResultThrew, true, 'releaseOrderReport com resultId inexistente deve lançar 404');
+
+    // Libera passando exam_id (compatibilidade) e sem pdf_base64 -> deve concluir pedido
+    const releasedOrder = await orderUC.releaseOrderReport(
+      newOrderForRelease.id,
+      'usr-biomed-001',
+      undefined,
+      createdRes.exam_id
+    );
+    assert.strictEqual(
+      releasedOrder.status,
+      'concluido',
+      'releaseOrderReport sem pdf_base64 e com resultId=exam_id deve concluir o atendimento'
+    );
+    assert.ok(
+      Boolean(releasedOrder.results?.[0]?.released_at),
+      'Resultado liberado deve ter released_at preenchido'
+    );
+
+    console.log('✅ [22/22] Unit Test: Check Up 1 (000) referências bioquímicas inline + robustez de releaseOrderReport');
+  }
+
+  console.log('\n🎉 TODOS OS 22 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {
