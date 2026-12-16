@@ -88,6 +88,15 @@ export function formatAgeLabel(ageDays?: number, birthDate?: string): string {
   return remMonths > 0 ? `${years} anos e ${remMonths} meses` : `${years} anos`;
 }
 
+const GENERIC_SPECIES_VALUES = new Set(['', 'todos', 'todas', 'ambos', 'geral']);
+
+function isSpeciesCompatible(refSpecies: string | undefined | null, targetSpecies: string): boolean {
+  const rSpec = String(refSpecies || '').trim().toLowerCase();
+  const tSpec = String(targetSpecies || '').trim().toLowerCase();
+  if (!tSpec) return true;
+  return GENERIC_SPECIES_VALUES.has(rSpec) || rSpec === tSpec;
+}
+
 export function resolveReferencesForPatient(
   references: ExamReference[],
   examId: string,
@@ -95,26 +104,23 @@ export function resolveReferencesForPatient(
   gender: string,
   ageDays: number
 ): ExamReference[] {
-  const examRefs = references.filter((r) => r.exam_id === examId);
+  const examRefs = references.filter(
+    (r) => r.exam_id === examId && isSpeciesCompatible(r.species, species)
+  );
   if (examRefs.length === 0) return [];
 
-  const normSpecies = (species || '').trim().toLowerCase();
   const normGender = (gender || 'Ambos').trim().toUpperCase();
 
   const exactMatches = examRefs.filter((r) => {
-    const rSpecies = (r.species || '').trim().toLowerCase();
     const rGender = (r.gender || 'Ambos').trim().toUpperCase();
-    const speciesMatch = rSpecies === normSpecies || rSpecies === 'todos';
     const genderMatch = rGender === 'AMBOS' || rGender === normGender;
     const ageMatch = ageDays >= r.min_age_days && ageDays <= r.max_age_days;
-    return speciesMatch && genderMatch && ageMatch;
+    return genderMatch && ageMatch;
   });
   if (exactMatches.length > 0) return exactMatches;
 
-  const speciesMatches = examRefs.filter(
-    (r) => (r.species || '').trim().toLowerCase() === normSpecies
-  );
-  return speciesMatches.length > 0 ? speciesMatches : examRefs;
+  // Fallback ONLY within the same compatible species (NEVER cross-species, e.g. Canino != Felino)
+  return examRefs;
 }
 
 export function buildReferenceSnapshotFromRefs(refs?: ExamReference[] | null): string {
@@ -158,6 +164,24 @@ export function resolveReferenceForPatient(
     ...matched[0],
     reference_text_content: combinedContent || matched[0].reference_text_content,
   };
+}
+
+export function sanitizeReferenceText(raw: string): string {
+  if (!raw) return '';
+  const withoutControls = stripFormControlsToText(String(raw));
+  const withBreaks = withoutControls
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<\/(?:td|th)>\s*<(?:td|th)\b[^>]*>/gi, ': ')
+    .replace(/<[^>]+>/g, ' ');
+
+  const decoded = decodeHtmlEntities(withBreaks).replace(/&mu;?/gi, 'µ');
+
+  return decoded
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter((line) => line.length > 0)
+    .join('\n');
 }
 
 export function decodeHtmlEntities(str: string): string {
@@ -374,13 +398,13 @@ const REFERENCE_ALIAS_GROUPS: string[][] = [
   ['proteina plasmatica', 'proteinas plasmaticas', 'proteina plasmaticas', 'ppt', 'pt plasmatica'],
   ['alt', 'tgp', 'alt/tgp', 'alt tgp', 'alanina aminotransferase'],
   ['ast', 'tgo', 'ast/tgo', 'ast tgo', 'aspartato aminotransferase'],
-  ['creatinina', 'crea'],
-  ['ureia', 'bun'],
+  ['creatinina', 'creatinina serica', 'crea'],
+  ['ureia', 'ureia serica', 'bun'],
   ['fosfatase alcalina', 'fa', 'fal', 'alp'],
   ['ggt', 'gama gt', 'gama glutamil transferase'],
   ['albumina', 'alb'],
   ['globulina', 'globulinas'],
-  ['proteinas totais', 'proteina total', 'pt'],
+  ['proteinas totais', 'proteina total', 'proteinas total', 'pt'],
   ['bilirrubina total', 'bt'],
   ['bilirrubina direta', 'bd'],
   ['bilirrubina indireta', 'bi'],
@@ -581,6 +605,11 @@ export function resolveSideBySideReference(
     .trim();
 
   if (isEmptyValue(raw)) return '—';
+
+  // Never repeat generic fallback phrases on individual analyte rows
+  if (/^(?:valores?\s+de\s+)?refer[eê]ncias?\s+padr[aã]o\b/i.test(raw)) {
+    return '—';
+  }
 
   const segments = raw
     .split(/\||;|\n/)
@@ -913,7 +942,7 @@ export const DEFAULT_MERGED_REPORT_TEMPLATE: Pick<
   </table>
   <div style="background:#1E293B;color:#ffffff;font-size:11px;font-weight:800;letter-spacing:0.6px;padding:6px 12px;border-radius:4px 4px 0 0;margin-bottom:8px;">RESULTADO(S) ANALÍTICO(S)</div>
   <div>{{resultados}}</div>
-  <div style="margin-top:12px;background:#F8FAFC;border:1px solid #cbd5e1;border-left:3px solid #0D4F44;border-radius:4px;padding:9px 12px;">
+  <div data-pdf-keep-together="true" style="margin-top:12px;background:#F8FAFC;border:1px solid #cbd5e1;border-left:3px solid #0D4F44;border-radius:4px;padding:9px 12px;break-inside:avoid;page-break-inside:avoid;">
     <div style="font-size:10.5px;font-weight:800;color:#1E293B;letter-spacing:0.4px;margin-bottom:5px;text-transform:uppercase;">VALORES DE REFERÊNCIA / PARÂMETROS</div>
     <div style="font-size:10.5px;color:#334155;line-height:1.5;">{{referencias}}</div>
   </div>
@@ -950,11 +979,10 @@ export function formatReferenceLinesHtml(raw: string): string {
   const withoutControls = stripFormControlsToText(String(raw || '')).trim();
   if (!withoutControls) return '—';
 
-  const hasHtml = /<[a-z][\s\S]*>/i.test(withoutControls);
-  if (hasHtml) {
+  const hasStructuredTable = /<table\b/i.test(withoutControls);
+  if (hasStructuredTable) {
     const sanitized = sanitizeReportHtmlFragment(withoutControls)
-      .replace(/\s*\|\s*/g, '<br/>')
-      .replace(/\r?\n/g, '<br/>')
+      .replace(/\bbackground(?:-color)?\s*:[^;"']+;?/gi, '')
       .replace(/(?:<br\s*\/?>\s*){2,}/gi, '<br/>')
       .replace(/^(?:\s*<br\s*\/?>\s*)+|(?:\s*<br\s*\/?>\s*)+$/gi, '')
       .trim();
@@ -964,8 +992,8 @@ export function formatReferenceLinesHtml(raw: string): string {
     return visibleText ? sanitized : '—';
   }
 
-  const decoded = decodeHtmlEntities(withoutControls);
-  const lines = decoded
+  const cleanText = sanitizeReferenceText(withoutControls);
+  const lines = cleanText
     .split(/\||\r?\n/)
     .map((line) => line.replace(/[ \t]+/g, ' ').trim())
     .filter((line) => line.length > 0 && !/^[\-–—]+$/.test(line));
@@ -1253,7 +1281,7 @@ export function renderHemogramaResultHtml(
 
   const extraTableHtml =
     extraEntries.length > 0
-      ? `<div style="margin-top:12px;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+      ? `<div data-pdf-page-break="before" data-pdf-keep-together="true" style="margin-top:12px;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;break-before:page;page-break-before:always;break-inside:avoid;page-break-inside:avoid;">
           <div style="padding:6px 10px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-size:11px;font-weight:700;color:#0b2240;text-transform:uppercase;letter-spacing:0.4px;">
             Outros Parâmetros / Bioquímica
           </div>
@@ -1399,7 +1427,7 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
           })
           .join('');
 
-  return `<div style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+  return `<div data-pdf-keep-together="true" style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;break-inside:avoid;page-break-inside:avoid;">
     <div style="padding:7px 12px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-weight:700;color:#0b2240;font-size:12px;display:flex;justify-content:space-between;align-items:center;">
       <span>[${escapeHtmlText(examCode)}] ${escapeHtmlText(examName)}</span>
       <span style="font-weight:600;color:#118a8a;font-size:10.5px;">${escapeHtmlText(section)}</span>
@@ -1563,12 +1591,24 @@ export function renderReportHtmlWithDynamicTags(
           (isHemograma && /hemograma/i.test(sanitizedRichHtml));
 
         if (richReplacesStructured) {
-          return `<div style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+          const { material: richMat, method: richMet } = resolveExamReportMetadata(res);
+          const richPlainText = decodeHtmlEntities(sanitizedRichHtml.replace(/<[^>]+>/g, ' '));
+          const hasExplicitRichMat = /\bMaterial\s*:/i.test(richPlainText);
+          const hasExplicitRichMet = /\bM[eé]todo(?:logia)?\s*:/i.test(richPlainText);
+          const richMetadataFooterHtml = renderMaterialMethodFooterHtml(
+            hasExplicitRichMat ? '' : richMat,
+            hasExplicitRichMet ? '' : richMet
+          );
+
+          return `<div data-pdf-keep-together="true" style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;break-inside:avoid;page-break-inside:avoid;">
             <div style="padding:7px 12px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-weight:700;color:#0b2240;font-size:12px;display:flex;justify-content:space-between;align-items:center;">
               <span>[${escapeHtml(examCode)}] ${escapeHtml(examName)}</span>
               <span style="font-weight:600;color:#118a8a;font-size:10.5px;">${escapeHtml(section)}</span>
             </div>
-            <div style="padding:12px 14px;font-size:12px;line-height:1.5;color:#0f172a;">${sanitizedRichHtml}</div>
+            <div style="padding:12px 14px;font-size:12px;line-height:1.5;color:#0f172a;">
+              ${sanitizedRichHtml}
+              ${richMetadataFooterHtml}
+            </div>
           </div>`;
         }
 
@@ -1588,7 +1628,7 @@ export function renderReportHtmlWithDynamicTags(
 
   const resultsHtml = `<div style="margin-top:12px;margin-bottom:14px;clear:both;display:block;">${resultsInnerHtml}</div>`;
 
-  const referencesHtml = (order.results || [])
+  const referencesInnerHtml = (order.results || [])
     .map((res) => {
       const rawRef =
         res.reference_snapshot ||
@@ -1601,6 +1641,7 @@ export function renderReportHtmlWithDynamicTags(
       )}:</strong></div><div style="margin-left:12px;color:#334155;">${formattedRef}</div></div>`;
     })
     .join('');
+  const referencesHtml = `<div data-pdf-keep-together="true" style="break-inside:avoid;page-break-inside:avoid;">${referencesInnerHtml}</div>`;
 
   const collectedNotes: string[] = [];
   if (order.notes && order.notes.trim()) {
@@ -2458,15 +2499,21 @@ export const api = {
   },
 
   async saveExamReference(ref: Partial<ExamReference>): Promise<ExamReference> {
-    if (ref.id) {
-      return request<ExamReference>(`/exam-references/${ref.id}`, {
+    const cleanedPayload: Partial<ExamReference> = {
+      ...ref,
+      ...(typeof ref.reference_text_content === 'string'
+        ? { reference_text_content: sanitizeReferenceText(ref.reference_text_content) }
+        : {}),
+    };
+    if (cleanedPayload.id) {
+      return request<ExamReference>(`/exam-references/${cleanedPayload.id}`, {
         method: 'PUT',
-        body: JSON.stringify(ref),
+        body: JSON.stringify(cleanedPayload),
       });
     }
     return request<ExamReference>('/exam-references', {
       method: 'POST',
-      body: JSON.stringify(ref),
+      body: JSON.stringify(cleanedPayload),
     });
   },
 

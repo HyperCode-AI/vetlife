@@ -10,11 +10,40 @@ export function decodeHtmlEntities(str: string): string {
     .replace(/&#160;?/gi, ' ')
     .replace(/&#x0*a0;?/gi, ' ')
     .replace(/\u00a0/g, ' ')
+    .replace(/&mu;/gi, 'µ')
+    .replace(/&deg;/gi, '°')
+    .replace(/&sup2;/gi, '²')
+    .replace(/&sup3;/gi, '³')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&bull;/gi, '•')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&amp;/gi, '&');
+}
+
+/**
+ * Sanitiza `reference_text_content` removendo tags HTML (ex.: <span style="background-color:...">,
+ * <div>, <p>), decodificando entidades (&nbsp;, &amp;, &mu; etc.) e preservando acentos,
+ * separadores (`|`, `:`, `;`) e quebras de linha limpas.
+ */
+export function sanitizeReferenceText(raw: string): string {
+  const withoutControls = stripFormControlsToText(String(raw || ''));
+  const withLineBreaks = withoutControls
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(td|th)>\s*<(td|th)\b[^>]*>/gi, ': ')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  const decoded = decodeHtmlEntities(withLineBreaks);
+  return decoded
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
 }
 
 function escapeHtml(str: string): string {
@@ -427,7 +456,7 @@ export function resolveSideBySideReference(
 
     for (const ref of matchedReferences) {
       const paramName = String(ref?.parameter_name || '').trim();
-      const content = String(ref?.reference_text_content || '').trim();
+      const content = sanitizeReferenceText(String(ref?.reference_text_content || ''));
       if (!paramName || !content) continue;
       // Só trata como referência individual direta quando o conteúdo não é um bloco multi-parâmetro
       const isMultiSegment = /[|\n;]/.test(content);
@@ -449,20 +478,11 @@ export function resolveSideBySideReference(
     }
   }
 
-  const withoutControls = stripFormControlsToText(String(referenceSnapshot || ''));
-  const raw = decodeHtmlEntities(
-    withoutControls
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(td|th)>\s*<(td|th)\b[^>]*>/gi, ': ')
-      .replace(/<\/(p|div|li|tr)>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\[[^\]]*\]/g, '\n')
-  )
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\r?\n\s*/g, '\n')
-    .trim();
+  const raw = sanitizeReferenceText(
+    String(referenceSnapshot || '').replace(/\[[^\]]*\]/g, '\n')
+  );
 
-  if (!raw) return '—';
+  if (!raw || /^valores de refer[eê]ncia padr[aã]o\b/i.test(raw)) return '—';
 
   const segments = raw
     .split(/\||;|\n/)
@@ -1178,9 +1198,27 @@ export class ReportRendererService {
         : '';
 
     if (rawRichHtml) {
-      resultadosContent = `<div class="vetlife-rich-report" style="margin-top:12px;margin-bottom:14px;font-size:12px;line-height:1.55;color:#0b2240;">${sanitizeReportHtmlFragment(
-        rawRichHtml
-      )}</div>`;
+      const sanitizedRich = sanitizeReportHtmlFragment(rawRichHtml);
+      const richPlain = decodeHtmlEntities(sanitizedRich.replace(/<[^>]+>/g, ' '));
+      const showMatForRich = Boolean(resolvedMaterial) && !/\bmaterial\s*:/i.test(richPlain);
+      const showMethForRich = Boolean(resolvedMethod) && !/\bm[eé]todo(?:logia)?\s*:/i.test(richPlain);
+      const richMetaFooterHtml =
+        showMatForRich || showMethForRich
+          ? `<div class="vetlife-exam-meta-footer" style="margin-top:8px;font-size:11px;color:#334155;line-height:1.45;">${
+              showMatForRich
+                ? `<div><strong style="color:#0b2240;">Material:</strong> ${escapeHtml(
+                    decodeHtmlEntities(resolvedMaterial)
+                  )}</div>`
+                : ''
+            }${
+              showMethForRich
+                ? `<div><strong style="color:#0b2240;">Método:</strong> ${escapeHtml(
+                    decodeHtmlEntities(resolvedMethod)
+                  )}</div>`
+                : ''
+            }</div>`
+          : '';
+      resultadosContent = `<div class="vetlife-rich-report" style="margin-top:12px;margin-bottom:14px;font-size:12px;line-height:1.55;color:#0b2240;">${sanitizedRich}${richMetaFooterHtml}</div>`;
     } else if (isHemograma) {
       const { hemogramaRows, extraEntries } = buildHemogramaAndExtraSections({
         fields: exam.input_fields || [],
@@ -1233,7 +1271,7 @@ export class ReportRendererService {
           })
           .join('');
 
-        extraSectionHtml = `<div class="vetlife-mixed-extra-section" style="margin-top:12px;"><div style="background:#e6f4f4;border:1px solid #cbd5e1;border-bottom:none;padding:6px 10px;font-weight:800;color:#0b2240;letter-spacing:0.5px;font-size:11px;text-transform:uppercase;">OUTROS PARÂMETROS / BIOQUÍMICA</div><table class="vetlife-extra-params-table" style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0;font-size:12px;">
+        extraSectionHtml = `<div class="vetlife-mixed-extra-section" data-pdf-page-break="before" data-pdf-keep-together="true" style="margin-top:12px;page-break-before:always;break-before:page;page-break-inside:avoid;break-inside:avoid;"><div style="background:#e6f4f4;border:1px solid #cbd5e1;border-bottom:none;padding:6px 10px;font-weight:800;color:#0b2240;letter-spacing:0.5px;font-size:11px;text-transform:uppercase;">OUTROS PARÂMETROS / BIOQUÍMICA</div><table class="vetlife-extra-params-table" style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0;font-size:12px;">
           <thead>
             <tr style="background:#118a8a;color:#ffffff;text-align:left;">
               <th style="padding:8px 10px;border:1px solid #118a8a;width:36%;font-weight:700;">Parâmetro Analisado</th>

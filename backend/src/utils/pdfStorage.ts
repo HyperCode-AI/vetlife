@@ -1120,6 +1120,7 @@ export function buildOrderPdfBuffer(
   const c1W = 172;
   const c2W = 120;
   const c3W = CONTENT_W - c1W - c2W; // 231 pt
+  let prevExamWasHemogramaOrMixed = false;
 
   resultsToInclude.forEach((res, idx) => {
     const examCode = toPlainAsciiPdf(res.exam?.code || (res as any).exam_code || 'EXM');
@@ -1133,7 +1134,17 @@ export function buildOrderPdfBuffer(
     );
 
     const calloutH = examTitleLines.length * 11.8 + 18;
-    ensureSpace(calloutH + 44);
+    const rawDynamicForBreak = res.dynamic_content || {};
+    const currIsHemograma = isHemogramaStructuredExam(res.exam, rawDynamicForBreak);
+
+    // Em laudos com múltiplos exames, inicia o próximo exame em página limpa se o anterior
+    // foi Hemograma/Painel Misto ou se não houver espaço confortável para o cabeçalho + primeiras linhas
+    if (idx > 0 && prevExamWasHemogramaOrMixed) {
+      startNewPage();
+    } else {
+      ensureSpace(calloutH + (idx > 0 ? 110 : 44));
+    }
+    prevExamWasHemogramaOrMixed = currIsHemograma;
 
     // Exam callout box with Teal left accent bar
     drawRectFill(M_LEFT, y - calloutH, CONTENT_W, calloutH, SOFT_TINT_FILL);
@@ -1326,10 +1337,15 @@ export function buildOrderPdfBuffer(
         y = rowBottom;
       }
 
-      // Em painéis mistos (Hemograma + Bioquímica), renderiza os demais parâmetros em tabela separada de 3 colunas
+      // Em painéis mistos (Hemograma + Bioquímica), inicia OUTROS PARÂMETROS / BIOQUÍMICA
+      // em uma nova página limpa para não misturar nem cortar no fim da página do Hemograma
       if (extraEntries.length > 0) {
-        y -= 8;
-        ensureSpace(54);
+        if (hemogramaRows.length > 0) {
+          startNewPage();
+        } else {
+          y -= 8;
+          ensureSpace(54);
+        }
         const secH = 16;
         const secBottom = y - secH;
         drawRectFill(M_LEFT, secBottom, CONTENT_W, secH, SECTION_BG_FILL);
@@ -1454,17 +1470,25 @@ export function buildOrderPdfBuffer(
     }
 
     // Material e Método configuráveis do exame / override no laudo (ZERO hardcoded)
-    if (!rawRichHtml) {
+    // Também exibidos em exames descritivos / rich_text quando não estiverem já no texto rico
+    {
       const { material: resolvedMat, method: resolvedMeth } = resolveExamReportMaterialAndMethod(
         res.exam,
         rawDynamic
       );
-      if (resolvedMat || resolvedMeth) {
+      const richPlain = rawRichHtml
+        ? decodeHtmlEntities(rawRichHtml.replace(/<[^>]+>/g, ' '))
+        : '';
+      const showMat = Boolean(resolvedMat) && (!rawRichHtml || !/\bmaterial\s*:/i.test(richPlain));
+      const showMeth =
+        Boolean(resolvedMeth) && (!rawRichHtml || !/\bm[eé]todo(?:logia)?\s*:/i.test(richPlain));
+
+      if (showMat || showMeth) {
         const metaLines: string[] = [];
-        if (resolvedMat) {
+        if (showMat) {
           metaLines.push(...wrapHelveticaText(`Material: ${resolvedMat}`, CONTENT_W - 12, 7.4, false));
         }
-        if (resolvedMeth) {
+        if (showMeth) {
           metaLines.push(...wrapHelveticaText(`Método: ${resolvedMeth}`, CONTENT_W - 12, 7.4, false));
         }
         const metaStep = 10.2;
@@ -1491,6 +1515,15 @@ export function buildOrderPdfBuffer(
         const refLineStep = 10.2;
         const headerPad = 22;
         const bottomPad = 6;
+        const fullRefBoxH = headerPad + refSectionLines.length * refLineStep + bottomPad;
+        const maxSinglePageH = 758 - BOTTOM_LIMIT;
+
+        // Se a caixa inteira de Valores de Referência cabe em 1 página mas não cabe no espaço restante,
+        // move a caixa inteira para a próxima página para NUNCA sair cortada ao meio
+        if (fullRefBoxH <= maxSinglePageH && y - fullRefBoxH < BOTTOM_LIMIT) {
+          startNewPage();
+        }
+
         let lineIdx = 0;
         let isFirstChunk = true;
 

@@ -69,6 +69,14 @@ const REPORT_SCOPED_CSS = `
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
+  [data-pdf-page-break="before"] {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+  [data-pdf-keep-together="true"] {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
 `;
 
 /**
@@ -430,6 +438,30 @@ export async function generateOrderPdfBlob(
       }
     }
 
+    const pageBreakBeforeCssYs = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-pdf-page-break="before"]')
+    )
+      .map((el) => Math.floor(el.getBoundingClientRect().top - containerRect.top))
+      .filter((top) => top > 0 && (footerTopCssPx === null || top < footerTopCssPx))
+      .sort((a, b) => a - b);
+
+    const keepTogetherCssBlocks = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-pdf-keep-together="true"]')
+    )
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        const top = Math.floor(rect.top - containerRect.top);
+        const bottom = Math.ceil(rect.bottom - containerRect.top);
+        return { top, bottom, height: Math.max(0, bottom - top) };
+      })
+      .filter(
+        (b) =>
+          b.height > 8 &&
+          b.top >= 0 &&
+          (footerTopCssPx === null || b.top < footerTopCssPx)
+      )
+      .sort((a, b) => a.top - b.top);
+
     const canvas = await html2canvas(container, {
       scale: 2,
       width: 794,
@@ -493,6 +525,17 @@ export async function generateOrderPdfBlob(
       footerTopPx !== null && footerHeightPx > 0 && footerHeightPx <= sliceHeightPx;
 
     const bodyEndPx = anchorFooterSeparately ? footerTopPx! : canvas.height;
+    const pageBreakBeforePxYs = pageBreakBeforeCssYs
+      .map((y) => Math.round(y * cssToCanvasScale))
+      .filter((y) => y > 0 && y < bodyEndPx);
+    const keepTogetherPxBlocks = keepTogetherCssBlocks.map((b) => ({
+      top: Math.round(b.top * cssToCanvasScale),
+      bottom: Math.min(bodyEndPx, Math.round(b.bottom * cssToCanvasScale)),
+      height: Math.round(b.height * cssToCanvasScale),
+    }));
+
+    const minPageContentPx = Math.round(24 * cssToCanvasScale);
+    const keepTogetherPadPx = Math.round(4 * cssToCanvasScale);
 
     let yOffsetPx = 0;
     let pageIdx = 0;
@@ -500,8 +543,35 @@ export async function generateOrderPdfBlob(
 
     while (yOffsetPx < bodyEndPx) {
       const remainingPx = bodyEndPx - yOffsetPx;
-      let currentSlicePx = Math.min(sliceHeightPx, remainingPx);
-      if (remainingPx > sliceHeightPx) {
+      let targetEndY = Math.min(bodyEndPx, yOffsetPx + sliceHeightPx);
+      let usedExplicitBreak = false;
+
+      // 1. Honor explicit [data-pdf-page-break="before"] markers within the current page
+      const forcedBreakY = pageBreakBeforePxYs.find(
+        (by) => by > yOffsetPx + minPageContentPx && by < targetEndY
+      );
+      if (forcedBreakY !== undefined) {
+        targetEndY = forcedBreakY;
+        usedExplicitBreak = true;
+      }
+
+      // 2. Avoid slicing [data-pdf-keep-together="true"] blocks across page boundaries
+      if (targetEndY < bodyEndPx) {
+        const straddling = keepTogetherPxBlocks.find(
+          (b) =>
+            b.top > yOffsetPx + minPageContentPx &&
+            b.top < targetEndY &&
+            b.bottom > targetEndY &&
+            b.height <= sliceHeightPx
+        );
+        if (straddling) {
+          targetEndY = Math.max(yOffsetPx + 1, straddling.top - keepTogetherPadPx);
+          usedExplicitBreak = true;
+        }
+      }
+
+      let currentSlicePx = Math.max(1, targetEndY - yOffsetPx);
+      if (!usedExplicitBreak && remainingPx > sliceHeightPx) {
         const cleanEndY = findCleanPageBreakY(
           canvas,
           yOffsetPx,

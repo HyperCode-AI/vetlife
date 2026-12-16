@@ -7,7 +7,10 @@ import { PriceTableUseCases } from '../application/use-cases/PriceTableUseCases'
 import { PublicAndPortalUseCases } from '../application/use-cases/PublicAndPortalUseCases';
 import { ReferenceAndTemplateUseCases } from '../application/use-cases/ReferenceAndTemplateUseCases';
 import { SignatureUseCases } from '../application/use-cases/SignatureUseCases';
-import { ReferenceResolverService } from '../domain/services/ReferenceResolverService';
+import {
+  ReferenceResolverService,
+  sanitizeReferenceText,
+} from '../domain/services/ReferenceResolverService';
 import {
   ReportRendererService,
   buildSignaturesBlockHtml,
@@ -1904,10 +1907,264 @@ async function runCrudUnitTests(): Promise<void> {
       'PDF deve refletir aviso técnico editado no rodapé do ReportTemplate'
     );
 
-    console.log('✅ [19/19] Unit Test: Template padrão unificado editável refletido no HTML e PDF nativo');
+    console.log('✅ [19/20] Unit Test: Template padrão unificado editável refletido no HTML e PDF nativo');
   }
 
-  console.log('\n🎉 TODOS OS 19 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 20. UNIT TEST: BLOQUEIO ENTRE ESPÉCIES + QUEBRA DE PÁGINA LIMPA NO PDF
+  // =========================================================================
+  {
+    const refResolver = new ReferenceResolverService();
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const allExams = await examUC.listExams();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+    const checkup000 = allExams.find((e) => e.code === '000')!;
+    const hemo057 = allExams.find((e) => e.code === '057')!;
+
+    // 20a. Paciente Canino com exame que SÓ tem referência Felino -> NUNCA retorna Felino!
+    const felinoOnlyRefs = [
+      {
+        id: 'ref-000-felino-only',
+        exam_id: checkup000.id,
+        parameter_name: 'Bioquímica Check Up 1 (Felino)',
+        species: 'Felino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: 'Ureia: 42,8 - 64,2 mg/dL | Creatinina: 0,8 - 1,8 mg/dL',
+      },
+    ];
+    const resolvedForCanino = refResolver.resolveReferencesForPatient(
+      felinoOnlyRefs,
+      checkup000.id,
+      'Canino',
+      'M',
+      730,
+      { inputFields: checkup000.input_fields, allExams }
+    );
+    assert.strictEqual(
+      resolvedForCanino.length,
+      0,
+      'Paciente Canino NUNCA deve receber referência cadastrada apenas para Felino'
+    );
+
+    // Mesmo sem ref Canino no [000], ainda pode herdar ref Canino do [057], sem jamais incluir Felino
+    const felino000PlusCanino057 = [
+      ...felinoOnlyRefs,
+      {
+        id: 'ref-057-canino-only',
+        exam_id: hemo057.id,
+        parameter_name: 'Hemograma Canino',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: 'Eritrócitos: 5,5 a 8,5 milhões/µL | Hemoglobina: 12,0 a 18,0 g/dL',
+      },
+    ];
+    const resolvedWithHemoCanino = refResolver.resolveReferencesForPatient(
+      felino000PlusCanino057,
+      checkup000.id,
+      'Canino',
+      'M',
+      730,
+      { inputFields: checkup000.input_fields, allExams }
+    );
+    assert.ok(
+      resolvedWithHemoCanino.some((r) => r.id === 'ref-057-canino-only'),
+      'Deve herdar referência Canino do [057]'
+    );
+    assert.ok(
+      !resolvedWithHemoCanino.some((r) => r.species === 'Felino'),
+      'NUNCA deve incluir referência de Felino para paciente Canino'
+    );
+
+    // 20b. Matching individual: Ureia Sérica, Creatinina Sérica, Proteínas Totais, Albumina, Globulina
+    const bioqSnapshot =
+      'ALT (TGP): 10 a 109 U/L | Fosfatase Alcalina: 20 a 156 U/L | Ureia: 21 a 60 mg/dL | ' +
+      'Creatinina: 0,5 a 1,5 mg/dL | Proteína Total: 5,4 a 7,5 g/dL | Albumina: 2,6 a 3,3 g/dL | Globulinas: 2,7 a 4,4 g/dL';
+    assert.strictEqual(resolveSideBySideReference('ureia', 'Ureia Sérica', bioqSnapshot), '21 a 60 mg/dL');
+    assert.strictEqual(resolveSideBySideReference('creatinina', 'Creatinina Sérica', bioqSnapshot), '0,5 a 1,5 mg/dL');
+    assert.strictEqual(resolveSideBySideReference('proteinas_totais', 'Proteínas Totais', bioqSnapshot), '5,4 a 7,5 g/dL');
+    assert.strictEqual(resolveSideBySideReference('albumina', 'Albumina', bioqSnapshot), '2,6 a 3,3 g/dL');
+    assert.strictEqual(resolveSideBySideReference('globulina', 'Globulina', bioqSnapshot), '2,7 a 4,4 g/dL');
+
+    // 20c. Painel Misto no PDF: OUTROS PARÂMETROS / BIOQUÍMICA em página separada do Hemograma e Valores de Referência intacto
+    const mixedPageRes = {
+      id: 'res-mixed-page-break',
+      order_id: baseOrder.id,
+      exam_id: checkup000.id,
+      exam: checkup000,
+      applied_price: 150,
+      dynamic_content: {
+        eritrocitos: '6,8',
+        hemoglobina: '15,2',
+        hematocrito: '45',
+        plaquetas: '280.000',
+        leucocitos_totais: '9.400',
+        bastonetes_pct: '1',
+        segmentados_pct: '68',
+        proteina_plasmatica: '6,9',
+        alt_tgp: '42',
+        fosfatase_alcalina: '85',
+        ureia: '35',
+        creatinina: '1,0',
+        proteinas_totais: '6,5',
+        albumina: '3,0',
+        globulina: '3,5',
+      },
+      reference_snapshot:
+        'Eritrócitos: 5,5 a 8,5 milhões/µL | Hemoglobina: 12,0 a 18,0 g/dL | Hematócrito: 37 a 55% | ' +
+        'Plaquetas: 175 a 500 mil/µL | Leucócitos Totais: 6.000 a 17.000 /µL | ' +
+        bioqSnapshot,
+      rich_report_html: null,
+      attachments: [],
+      pdf_url: null,
+      released_at: new Date().toISOString(),
+      released_by: 'usr-biomed-001',
+    };
+
+    const mixedHtml = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: checkup000,
+      result: mixedPageRes,
+    });
+    assert.ok(
+      mixedHtml.includes('data-pdf-page-break="before"') && mixedHtml.includes('break-before:page'),
+      'HTML de painel misto deve marcar quebra de página limpa antes de OUTROS PARÂMETROS / BIOQUÍMICA'
+    );
+
+    const mixedPdfStr = buildOrderPdfBuffer(
+      { ...baseOrder, results: [mixedPageRes] },
+      mixedPageRes.id,
+      undefined,
+      defaultTpl
+    ).toString('latin1');
+    const pageCountMatch = mixedPdfStr.match(/\/Count\s+(\d+)/);
+    assert.ok(pageCountMatch && Number(pageCountMatch[1]) >= 2, 'PDF de painel misto deve separar Hemograma e Bioquímica em >= 2 páginas');
+    const refTitleEncoded = encodePdfWinAnsiLiteral('Valores de Referência (Canino):');
+    const refTitleOccurrences = mixedPdfStr.split(refTitleEncoded).length - 1;
+    assert.strictEqual(
+      refTitleOccurrences,
+      1,
+      'Caixa de Valores de Referência deve aparecer em bloco único sem quebrar o cabeçalho'
+    );
+
+    console.log('✅ [20/21] Unit Test: Bloqueio entre espécies (Canino ≠ Felino), aliases bioquímicos e quebra de página limpa');
+  }
+
+  // =========================================================================
+  // 21. UNIT TEST: SANITIZE REFERENCE TEXT, MATERIAL/MÉTODO EM RICH_TEXT & FALLBACK PADRÃO
+  // =========================================================================
+  {
+    const renderer = new ReportRendererService();
+    const defaultTpl = await repo.getDefaultReportTemplate();
+    const orders = await repo.listOrders();
+    const baseOrder = orders[0];
+    const allExams = await examUC.listExams();
+
+    // 21a. sanitizeReferenceText remove HTML/estilos inline/&nbsp; preservando multi-linha e acentos
+    assert.strictEqual(
+      sanitizeReferenceText('<div><span style="background-color: rgb(245,245,247);">21 - 102 U/L</span></div>&nbsp;'),
+      '21 - 102 U/L'
+    );
+    assert.strictEqual(
+      sanitizeReferenceText('<p>Eritrócitos: 5,5 a 8,5 milhões/&mu;L</p><div>Hemoglobina: 12 - 18 g/dL</div>'),
+      'Eritrócitos: 5,5 a 8,5 milhões/µL\nHemoglobina: 12 - 18 g/dL'
+    );
+
+    // 21b. createReference / updateReference persistem texto limpo sem HTML cru
+    const createdRef = await refTplUC.createReference({
+      exam_id: allExams[0].id,
+      parameter_name: 'ALT/TGP',
+      species: 'Canino',
+      gender: 'Ambos',
+      min_age_days: 0,
+      max_age_days: 9125,
+      reference_text_content: '<div><span style="background-color: rgb(245, 245, 247);">21 - 102 U/L</span></div>&nbsp;',
+    });
+    assert.strictEqual(createdRef.reference_text_content, '21 - 102 U/L', 'createReference deve persistir texto limpo sem HTML');
+
+    const updatedRef = await refTplUC.updateReference(createdRef.id, {
+      reference_text_content: '<p><span style="color: #000;">10 - 109 U/L</span></p>',
+    });
+    assert.strictEqual(updatedRef.reference_text_content, '10 - 109 U/L', 'updateReference deve persistir texto limpo sem HTML');
+    await refTplUC.deleteReference(createdRef.id);
+
+    // 21c. Exame descritivo / rich_text exibe Material e Método cadastrados sem duplicar quando já presentes no HTML rico
+    const richExam = {
+      ...baseOrder.results![0].exam!,
+      report_mode: 'rich_text' as const,
+      report_material: 'Raspado de Pele',
+      report_method: 'Microscopia óptica com KOH 10%',
+    };
+    const richResWithoutMeta = {
+      ...baseOrder.results![0],
+      id: 'res-rich-no-meta',
+      exam: richExam,
+      dynamic_content: {},
+      rich_report_html: '<p><strong>Resultado:</strong> Ausência de ácaros e estruturas fúngicas.</p>',
+    };
+    const richHtmlWithFooter = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: richExam,
+      result: richResWithoutMeta,
+    });
+    assert.ok(richHtmlWithFooter.includes('Material:</strong> Raspado de Pele'), 'HTML rich_text deve exibir Material cadastrado no exame');
+    assert.ok(richHtmlWithFooter.includes('Método:</strong> Microscopia óptica com KOH 10%'), 'HTML rich_text deve exibir Método cadastrado no exame');
+
+    const richPdfWithFooter = buildOrderPdfBuffer(
+      { ...baseOrder, results: [richResWithoutMeta] },
+      richResWithoutMeta.id,
+      undefined,
+      defaultTpl
+    ).toString('latin1');
+    assert.ok(richPdfWithFooter.includes('Material: Raspado de Pele'), 'PDF rich_text deve exibir Material cadastrado no exame');
+    assert.ok(
+      richPdfWithFooter.includes(encodePdfWinAnsiLiteral('Método: Microscopia óptica com KOH 10%')),
+      'PDF rich_text deve exibir Método cadastrado no exame'
+    );
+
+    // Quando o texto rico JÁ contém Material: e Método:, NÃO deve duplicar
+    const richResAlreadyHasMeta = {
+      ...richResWithoutMeta,
+      id: 'res-rich-has-meta',
+      rich_report_html:
+        '<p><strong>Resultado:</strong> Negativo.</p><p><em>Material:</em> Raspado cutâneo<br/><em>Método:</em> Exame direto</p>',
+    };
+    const richHtmlNoDup = renderer.renderExamResultHtml({
+      template: defaultTpl,
+      order: baseOrder,
+      patient: baseOrder.patient!,
+      vet: baseOrder.vet!,
+      exam: richExam,
+      result: richResAlreadyHasMeta,
+    });
+    assert.ok(!richHtmlNoDup.includes('vetlife-exam-meta-footer'), 'HTML rich_text não deve duplicar Material/Método já presentes no texto rico');
+
+    // 21d. resolveSideBySideReference retorna '—' para a frase genérica padrão de fallback
+    assert.strictEqual(
+      resolveSideBySideReference(
+        'ureia',
+        'Ureia',
+        'Valores de referência padrão segundo literatura médico-veterinária vigente.'
+      ),
+      '—',
+      'Frase genérica padrão não deve ser repetida na coluna individual de cada analito'
+    );
+
+    console.log('✅ [21/21] Unit Test: sanitizeReferenceText, Material/Método em rich_text sem duplicação e fallback genérico');
+  }
+
+  console.log('\n🎉 TODOS OS 21 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

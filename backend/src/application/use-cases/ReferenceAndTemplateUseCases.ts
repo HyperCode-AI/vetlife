@@ -4,7 +4,10 @@ import {
   IReferenceRepository,
   IReportTemplateRepository,
 } from '../../domain/repositories/IVetLifeRepository';
-import { ReferenceResolverService } from '../../domain/services/ReferenceResolverService';
+import {
+  ReferenceResolverService,
+  sanitizeReferenceText,
+} from '../../domain/services/ReferenceResolverService';
 
 export class ReferenceAndTemplateUseCases {
   private readonly referenceResolver = new ReferenceResolverService();
@@ -50,7 +53,8 @@ export class ReferenceAndTemplateUseCases {
     max_value?: number | null;
     unit?: string;
   }): Promise<ExamReference> {
-    if (!input.exam_id || !input.species || !input.reference_text_content) {
+    const cleanRefContent = sanitizeReferenceText(input.reference_text_content);
+    if (!input.exam_id || !input.species || !cleanRefContent) {
       throw new ValidationError(
         'Selecione o exame, a espécie e informe os valores de referência.'
       );
@@ -58,12 +62,12 @@ export class ReferenceAndTemplateUseCases {
 
     return this.refRepo.createExamReference({
       exam_id: input.exam_id,
-      parameter_name: input.parameter_name,
-      species: input.species,
+      parameter_name: input.parameter_name?.trim(),
+      species: input.species.trim(),
       gender: input.gender || 'Ambos',
       min_age_days: Number(input.min_age_days ?? 0),
       max_age_days: Number(input.max_age_days ?? 9125),
-      reference_text_content: input.reference_text_content,
+      reference_text_content: cleanRefContent,
       min_value: input.min_value ?? null,
       max_value: input.max_value ?? null,
       unit: input.unit || '',
@@ -74,7 +78,17 @@ export class ReferenceAndTemplateUseCases {
     id: string,
     input: Partial<ExamReference>
   ): Promise<ExamReference> {
-    return this.refRepo.updateExamReference(id, input);
+    const sanitizedPatch: Partial<ExamReference> = {
+      ...input,
+      ...(input.reference_text_content !== undefined
+        ? { reference_text_content: sanitizeReferenceText(input.reference_text_content) }
+        : {}),
+      ...(input.parameter_name !== undefined
+        ? { parameter_name: input.parameter_name.trim() }
+        : {}),
+      ...(input.species !== undefined ? { species: input.species.trim() } : {}),
+    };
+    return this.refRepo.updateExamReference(id, sanitizedPatch);
   }
 
   public async deleteReference(id: string): Promise<void> {

@@ -107,6 +107,32 @@ export const RichHtmlEditor: React.FC<RichHtmlEditorProps> = ({
     emitChange();
   };
 
+  // Intercept paste to strip external HTML/inline CSS (background-color, font-family, spans) while preserving line breaks
+  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const rawPlain = e.clipboardData?.getData('text/plain') || '';
+    const cleanPlain = rawPlain
+      .replace(/\r\n?/g, '\n')
+      .replace(/\u00a0/g, ' ');
+    if (!cleanPlain) return;
+
+    const inserted = document.execCommand('insertText', false, cleanPlain);
+    if (!inserted) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const textNode = document.createTextNode(cleanPlain);
+        range.insertNode(textNode);
+        range.setStartAfter(textNode);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+    emitChange();
+  };
+
   return (
     <div
       className={`rounded-2xl border bg-white overflow-hidden transition ${
@@ -287,6 +313,7 @@ export const RichHtmlEditor: React.FC<RichHtmlEditorProps> = ({
         contentEditable
         suppressContentEditableWarning
         onFocus={onFocus}
+        onPaste={handlePaste}
         onInput={emitChange}
         onBlur={emitChange}
         data-placeholder={placeholder}

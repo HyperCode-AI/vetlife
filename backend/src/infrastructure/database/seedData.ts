@@ -104,7 +104,7 @@ export function createInitialSeedState(): SeedDatabaseState {
 </table>
 <div style="background:#1E293B;color:#ffffff;font-size:11px;font-weight:700;letter-spacing:0.6px;padding:6px 10px;text-transform:uppercase;margin:10px 0 8px;">RESULTADO(S) ANALÍTICO(S)</div>
 {{resultados}}
-<div style="border-left:3px solid #118a8a;background:#f0f8f8;padding:8px 10px;margin:12px 0 8px;font-size:10.5px;color:#334155;line-height:1.5;">
+<div data-pdf-keep-together="true" style="border-left:3px solid #118a8a;background:#f0f8f8;padding:8px 10px;margin:12px 0 8px;font-size:10.5px;color:#334155;line-height:1.5;page-break-inside:avoid;break-inside:avoid;">
   <div style="font-weight:700;color:#0b2240;margin-bottom:4px;">Valores de Referência ({{especie}}):</div>
   <div>{{referencias}}</div>
 </div>`,

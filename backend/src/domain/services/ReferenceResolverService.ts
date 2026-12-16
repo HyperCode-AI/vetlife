@@ -3,7 +3,10 @@ import {
   isDescriptiveOrObservationField,
   matchesParameterName,
   resolveSideBySideReference,
+  sanitizeReferenceText,
 } from './ReportRendererService';
+
+export { sanitizeReferenceText };
 
 /**
  * SRP: Domain service responsible for HU-04
@@ -47,32 +50,55 @@ export class ReferenceResolverService {
     };
   }
 
+  private isSpeciesCompatible(
+    refSpeciesRaw: string | undefined,
+    patientSpeciesRaw: string
+  ): boolean {
+    const refSpecies = String(refSpeciesRaw || '').trim().toLowerCase();
+    const patientSpecies = String(patientSpeciesRaw || '').trim().toLowerCase();
+    if (
+      !refSpecies ||
+      refSpecies === 'todos' ||
+      refSpecies === 'todas' ||
+      refSpecies === 'ambos'
+    ) {
+      return true;
+    }
+    if (!patientSpecies) {
+      return false;
+    }
+    return refSpecies === patientSpecies;
+  }
+
   private filterByPatientDemographics(
     refs: ExamReference[],
     species: string,
     gender: string,
     ageDays: number
   ): ExamReference[] {
-    const normalizedSpecies = (species || '').trim().toLowerCase();
     const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
 
-    const exactMatches = refs.filter((ref) => {
-      const refSpecies = (ref.species || '').trim().toLowerCase();
-      const speciesMatch = refSpecies === normalizedSpecies || refSpecies === 'todos';
+    // REGRA VETERINÁRIA CRÍTICA: NUNCA permitir fallback para outra espécie!
+    const sameSpeciesRefs = refs.filter((ref) =>
+      this.isSpeciesCompatible(ref.species, species)
+    );
+    if (sameSpeciesRefs.length === 0) {
+      return [];
+    }
+
+    const exactMatches = sameSpeciesRefs.filter((ref) => {
       const genderMatch =
         ref.gender === 'Ambos' || (ref.gender || '').toUpperCase() === normalizedGender;
       const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
-      return speciesMatch && genderMatch && ageMatch;
+      return genderMatch && ageMatch;
     });
 
     if (exactMatches.length > 0) {
       return exactMatches;
     }
 
-    const speciesMatches = refs.filter(
-      (ref) => (ref.species || '').trim().toLowerCase() === normalizedSpecies
-    );
-    return speciesMatches.length > 0 ? speciesMatches : refs;
+    // Fallback permitido APENAS dentro da mesma espécie (ou genérica), nunca outra espécie
+    return sameSpeciesRefs;
   }
 
   public resolveReferencesForPatient(
@@ -156,15 +182,13 @@ export class ReferenceResolverService {
     // e complementa com referências individuais compatíveis (mesma espécie/sexo/idade) cadastradas
     // em outros exames do catálogo (ex.: ALT/TGP e CREATININA individuais para o perfil [01CAT]).
     const baseSnapshot = combined.length > 0 ? this.buildReferenceSnapshotText(combined) : '';
-    const normalizedSpecies = (species || '').trim().toLowerCase();
     const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
 
     const otherRefs = allReferences.filter((ref) => {
       if (ref.exam_id === examId) return false;
-      const content = String(ref.reference_text_content || '').trim();
+      const content = sanitizeReferenceText(String(ref.reference_text_content || ''));
       if (!content || /[|\n;]/.test(content)) return false;
-      const refSpecies = (ref.species || '').trim().toLowerCase();
-      const speciesMatch = refSpecies === normalizedSpecies || refSpecies === 'todos';
+      const speciesMatch = this.isSpeciesCompatible(ref.species, species);
       const genderMatch =
         ref.gender === 'Ambos' || (ref.gender || '').toUpperCase() === normalizedGender;
       const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
@@ -221,7 +245,7 @@ export class ReferenceResolverService {
     return references
       .map((ref) => {
         const rangeLabel = `${ref.species} | Sexo: ${ref.gender} | Idade: ${ref.min_age_days} a ${ref.max_age_days} dias`;
-        const content = String(ref.reference_text_content || '').trim();
+        const content = sanitizeReferenceText(String(ref.reference_text_content || ''));
         const paramName = String(ref.parameter_name || '').trim();
         const isMultiLineOrKeyed = /[|\n;:]/.test(content);
         const formattedContent =

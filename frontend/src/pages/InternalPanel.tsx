@@ -70,6 +70,7 @@ import {
   resolveReferenceForPatient,
   resolveReferencesForPatient,
   resolveSideBySideReference,
+  sanitizeReferenceText,
 } from '../services/api';
 import { RichHtmlEditor } from '../components/RichHtmlEditor';
 import { SignaturesManager } from '../components/SignaturesManager';
@@ -2179,8 +2180,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
   const handleAddReference = async (e: React.FormEvent) => {
     e.preventDefault();
-    const stripped = newRefForm.reference_text_content.replace(/<[^>]+>/g, '').trim();
-    if (!stripped) {
+    const cleanedContent = sanitizeReferenceText(newRefForm.reference_text_content);
+    if (!cleanedContent) {
       showToast('Preencha o conteúdo e layout da referência antes de salvar.');
       return;
     }
@@ -2188,6 +2189,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     await api.saveExamReference({
       ...(editingReferenceId ? { id: editingReferenceId } : {}),
       ...newRefForm,
+      reference_text_content: cleanedContent,
       exam_name: ex?.name || 'Exame',
     });
     await loadAllData();
