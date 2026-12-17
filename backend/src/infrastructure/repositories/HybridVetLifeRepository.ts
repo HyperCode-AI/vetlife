@@ -1759,8 +1759,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           { inputFields: exam.input_fields, allExams: this.state.exams }
         );
         const refSnapshot =
-          r.reference_snapshot ||
-          this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
+          matchedRefs.length > 0
+            ? this.referenceResolver.buildReferenceSnapshotText(matchedRefs)
+            : r.reference_snapshot ||
+              this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
 
         const template =
           this.state.reportTemplates.find((t) => t.id === exam.reference_template_id) ||
@@ -1858,7 +1860,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
                 )
                 : [];
             const refSnapshot =
-              r.reference_snapshot || this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
+              matchedRefs.length > 0
+                ? this.referenceResolver.buildReferenceSnapshotText(matchedRefs)
+                : r.reference_snapshot || this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
             const tpl = (exam?.reference_template_id && tplMap.get(exam.reference_template_id)) || defaultTpl;
             if (!resolvedOrderTemplate && tpl) {
               resolvedOrderTemplate = tpl;
@@ -1978,7 +1982,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
             )
           : [];
       const refSnapshot =
-        r.reference_snapshot || this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
+        matchedRefs.length > 0
+          ? this.referenceResolver.buildReferenceSnapshotText(matchedRefs)
+          : r.reference_snapshot || this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
       const tpl = (exam?.reference_template_id && tplMap.get(exam.reference_template_id)) || defaultTpl;
       if (!resolvedOrderTemplate && tpl) {
         resolvedOrderTemplate = tpl;

@@ -1388,6 +1388,7 @@ async function runCrudUnitTests(): Promise<void> {
         '<p><strong>Observações:</strong> Recomenda-se realização de cultura fúngica para elucidação diagnóstica.</p>' +
         '<p><strong>Método:</strong> Microscopia óptica com clarificação em KOH 10%.</p>',
       reference_snapshot: 'Valores de referência padrão segundo literatura médico-veterinária vigente.',
+      matched_references: [],
     };
 
     const pdfBuf = buildOrderPdfBuffer(
@@ -2289,7 +2290,217 @@ async function runCrudUnitTests(): Promise<void> {
     console.log('✅ [22/22] Unit Test: Check Up 1 (000) referências bioquímicas inline + robustez de releaseOrderReport');
   }
 
-  console.log('\n🎉 TODOS OS 22 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 23. ROUND 12: Hemograma com reference_snapshot antigo/genérico vs matched_references,
+  //     Painel Misto (000) com snapshot incompleto + normalização de espécie/sexo
+  // =========================================================================
+  {
+    const refResolver23 = new ReferenceResolverService();
+    const allOrders23 = await orderUC.listOrders();
+    const baseOrder23 = allOrders23[0];
+    const defaultTpl23 = await repo.getDefaultReportTemplate();
+
+    const hemoRefCanino = {
+      id: 'ref-hemo-23-canino',
+      exam_id: 'exam-057-23',
+      parameter_name: 'Hemograma Completo Canino',
+      species: 'Canino',
+      gender: 'Ambos' as const,
+      min_age_days: 0,
+      max_age_days: 9125,
+      reference_text_content:
+        'Eritrócitos: 5,5 a 8,5 milhões/µL | Hemoglobina: 12,0 a 18,0 g/dL | Hematócrito: 37 a 55% | Plaquetas: 175 a 500 mil/µL | Leucócitos Totais: 6.000 a 17.000 /µL',
+    };
+
+    const hemoExam23 = {
+      ...baseOrder23.results![0].exam!,
+      id: 'exam-057-23',
+      code: '057',
+      name: 'Hemograma Completo',
+      section: 'Hematologia',
+      report_mode: 'structured' as const,
+      input_fields: [
+        { id: 'f23-1', exam_id: 'exam-057-23', field_name: 'hemacias', field_label: 'Hemácias', field_type: 'number' as const, is_required: false, unit: 'milhões/µL', display_order: 1, options: [] },
+        { id: 'f23-2', exam_id: 'exam-057-23', field_name: 'hemoglobina', field_label: 'Hemoglobina', field_type: 'number' as const, is_required: false, unit: 'g/dL', display_order: 2, options: [] },
+        { id: 'f23-3', exam_id: 'exam-057-23', field_name: 'hematocrito', field_label: 'Hematócrito', field_type: 'number' as const, is_required: false, unit: '%', display_order: 3, options: [] },
+        { id: 'f23-4', exam_id: 'exam-057-23', field_name: 'plaquetas', field_label: 'Plaquetas', field_type: 'number' as const, is_required: false, unit: 'mil/µL', display_order: 4, options: [] },
+        { id: 'f23-5', exam_id: 'exam-057-23', field_name: 'leucocitos_totais', field_label: 'Leucócitos Totais', field_type: 'number' as const, is_required: false, unit: '/µL', display_order: 5, options: [] },
+      ],
+    };
+
+    // 23a. Hemograma com reference_snapshot antigo/genérico mas com matched_references válidos
+    const staleGenericSnapshot =
+      'Valores de referência padrão segundo literatura médico-veterinária vigente.';
+    const hemoResStale = {
+      ...baseOrder23.results![0],
+      id: 'res-hemo-stale-23',
+      exam_id: hemoExam23.id,
+      exam: hemoExam23,
+      dynamic_content: {
+        hemacias: '6,8',
+        hemoglobina: '15,1',
+        hematocrito: '44',
+        plaquetas: '280',
+        leucocitos_totais: '9.500',
+      },
+      reference_snapshot: staleGenericSnapshot,
+      matched_references: [hemoRefCanino],
+      rich_report_html: null,
+    };
+
+    assert.strictEqual(
+      resolveSideBySideReference('hemacias', 'Hemácias', staleGenericSnapshot, [hemoRefCanino]),
+      '5,5 a 8,5 milhões/µL',
+      'resolveSideBySideReference deve usar fallback de matchedReferences multi-linha quando referenceSnapshot for frase genérica'
+    );
+
+    const hemoPdfStale = buildOrderPdfBuffer(
+      { ...baseOrder23, results: [hemoResStale] },
+      hemoResStale.id,
+      undefined,
+      defaultTpl23
+    ).toString('latin1');
+    assert.ok(
+      hemoPdfStale.includes(encodePdfWinAnsiLiteral('5,5 a 8,5')),
+      'PDF do Hemograma deve exibir referência de Eritrócitos/Hemácias mesmo quando reference_snapshot salvo era genérico'
+    );
+    assert.ok(
+      hemoPdfStale.includes(encodePdfWinAnsiLiteral('12,0 a 18,0 g/dL')),
+      'PDF do Hemograma deve exibir referência de Hemoglobina vinda de matched_references'
+    );
+    assert.ok(
+      !hemoPdfStale.includes(encodePdfWinAnsiLiteral('literatura médico-veterinária vigente')),
+      'PDF do Hemograma não deve exibir a frase genérica obsoleta quando há matched_references válidos'
+    );
+
+    // 23b. Painel Misto (000) com snapshot antigo só de Bioquímica, mas matched_references com [057] + Bioquímica
+    const bioqRef23 = {
+      id: 'ref-bioq-23',
+      exam_id: 'exam-000-23',
+      parameter_name: 'Bioquímica Check Up 1',
+      species: 'Canino',
+      gender: 'Ambos' as const,
+      min_age_days: 0,
+      max_age_days: 9125,
+      reference_text_content: 'Ureia: 21 a 60 mg/dL | Creatinina: 0,5 a 1,5 mg/dL',
+    };
+    const bioqOnlySnapshot = 'Ureia: 21 a 60 mg/dL | Creatinina: 0,5 a 1,5 mg/dL';
+    assert.strictEqual(
+      resolveSideBySideReference('hemacias', 'Hemácias', bioqOnlySnapshot, [bioqRef23, hemoRefCanino]),
+      '5,5 a 8,5 milhões/µL',
+      'Painel Misto com snapshot antigo só de Bioquímica deve resolver Hemácias via matchedReferences herdado do [057]'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('ureia', 'Ureia', bioqOnlySnapshot, [bioqRef23, hemoRefCanino]),
+      '21 a 60 mg/dL',
+      'Painel Misto deve continuar resolvendo Ureia normalmente'
+    );
+
+    const mixedExam23 = {
+      ...hemoExam23,
+      id: 'exam-000-23',
+      code: '000',
+      name: 'PAINEL CHECK UP 1',
+      input_fields: [
+        ...hemoExam23.input_fields,
+        { id: 'f23-6', exam_id: 'exam-000-23', field_name: 'ureia', field_label: 'Ureia', field_type: 'number' as const, is_required: false, unit: 'mg/dL', display_order: 6, options: [] },
+        { id: 'f23-7', exam_id: 'exam-000-23', field_name: 'creatinina', field_label: 'Creatinina', field_type: 'number' as const, is_required: false, unit: 'mg/dL', display_order: 7, options: [] },
+      ],
+    };
+    const mixedRes23 = {
+      ...hemoResStale,
+      id: 'res-mixed-23',
+      exam_id: mixedExam23.id,
+      exam: mixedExam23,
+      dynamic_content: {
+        hemacias: '6,8',
+        hemoglobina: '15,1',
+        hematocrito: '44',
+        ureia: '35',
+        creatinina: '1,0',
+      },
+      reference_snapshot: bioqOnlySnapshot,
+      matched_references: [bioqRef23, hemoRefCanino],
+    };
+    const mixedPdf23 = buildOrderPdfBuffer(
+      { ...baseOrder23, results: [mixedRes23] },
+      mixedRes23.id,
+      undefined,
+      defaultTpl23
+    ).toString('latin1');
+    assert.ok(
+      mixedPdf23.includes(encodePdfWinAnsiLiteral('5,5 a 8,5')) &&
+        mixedPdf23.includes(encodePdfWinAnsiLiteral('21 a 60 mg/dL')),
+      'PDF do Painel Misto deve exibir tanto referências do Hemograma quanto da Bioquímica'
+    );
+
+    // 23c. Normalização de espécie ('canina' <-> 'Canino', 'felina' <-> 'Felino', 'Geral') e sexo ('ambos', 'M' <-> 'Macho', 'F' <-> 'Fêmea')
+    const normRefs = [
+      {
+        id: 'ref-norm-canino-m',
+        exam_id: 'exam-norm-1',
+        parameter_name: 'Ref Canino Macho',
+        species: 'Canino',
+        gender: 'Macho' as any,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: 'Eritrócitos: 5,5 a 8,5 milhões/µL',
+      },
+      {
+        id: 'ref-norm-felino-f',
+        exam_id: 'exam-norm-1',
+        parameter_name: 'Ref Felino Fêmea',
+        species: 'Felino',
+        gender: 'Fêmea' as any,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: 'Eritrócitos: 5,0 a 10,0 milhões/µL',
+      },
+      {
+        id: 'ref-norm-geral-ambos',
+        exam_id: 'exam-norm-2',
+        parameter_name: 'Ref Geral',
+        species: 'Geral',
+        gender: 'ambos' as any,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: 'Glicose: 70 a 110 mg/dL',
+      },
+    ];
+    const matchedCaninaM = refResolver23.resolveReferencesForPatient(
+      normRefs,
+      'exam-norm-1',
+      'Canina',
+      'M',
+      730
+    );
+    assert.strictEqual(matchedCaninaM.length, 1, 'Espécie "Canina" + sexo "M" deve casar com "Canino" + "Macho"');
+    assert.strictEqual(matchedCaninaM[0].id, 'ref-norm-canino-m');
+
+    const matchedFelinaF = refResolver23.resolveReferencesForPatient(
+      normRefs,
+      'exam-norm-1',
+      'felina',
+      'F',
+      730
+    );
+    assert.strictEqual(matchedFelinaF.length, 1, 'Espécie "felina" + sexo "F" deve casar com "Felino" + "Fêmea"');
+    assert.strictEqual(matchedFelinaF[0].id, 'ref-norm-felino-f');
+
+    const matchedGeral = refResolver23.resolveReferencesForPatient(
+      normRefs,
+      'exam-norm-2',
+      'Canino',
+      'F',
+      730
+    );
+    assert.strictEqual(matchedGeral.length, 1, 'Espécie "Geral" + sexo "ambos" (minúsculo) deve casar');
+    assert.strictEqual(matchedGeral[0].id, 'ref-norm-geral-ambos');
+
+    console.log('✅ [23/23] Unit Test: Precedência matched_references no Hemograma/Painel Misto + normalização espécie/sexo');
+  }
+
+  console.log('\n🎉 TODOS OS 23 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

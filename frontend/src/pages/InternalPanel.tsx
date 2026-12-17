@@ -1649,6 +1649,11 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const currentExamMeta =
     exams.find((e) => e.id === currentResultItem?.exam_id) || currentResultItem?.exam;
 
+  const isGenericReferencePlaceholder = (val?: string | null): boolean => {
+    const t = String(val || '').trim();
+    return !t || /^(?:valores?\s+de\s+)?refer[eê]ncias?\s+padr[aã]o\b/i.test(t);
+  };
+
   const matchedRefForCurrentResult = (() => {
     if (!currentOrder || !currentResultItem?.exam_id) return null;
     const species = currentOrder.patient?.species || 'Canino';
@@ -1657,7 +1662,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       currentOrder.patient?.birth_date,
       currentOrder.patient?.age_days
     );
-    const baseRef = resolveReferenceForPatient(
+    const matchedRefs = resolveReferencesForPatient(
       references,
       currentResultItem.exam_id,
       species,
@@ -1668,11 +1673,15 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       (currentExamMeta?.input_fields && currentExamMeta.input_fields.length > 0
         ? currentExamMeta.input_fields
         : currentResultItem.input_fields) || [];
+    const existingNonGenericSnapshot = isGenericReferencePlaceholder(
+      currentResultItem.reference_snapshot
+    )
+      ? ''
+      : String(currentResultItem.reference_snapshot || '').trim();
     const baseText =
-      baseRef?.reference_text_content ||
+      buildReferenceSnapshotFromRefs(matchedRefs) ||
       buildReferenceSnapshotFromRefs(currentResultItem.matched_references) ||
-      currentResultItem.reference_snapshot ||
-      '';
+      existingNonGenericSnapshot;
     const enrichedText = enrichReferenceSnapshotWithIndividualExams(
       baseText,
       currentFields,
@@ -1684,9 +1693,11 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       currentResultItem.exam_id,
       currentResultItem.exam_name || currentExamMeta?.name
     );
-    if (!baseRef && !enrichedText) return null;
-    return baseRef
-      ? { ...baseRef, reference_text_content: enrichedText || baseRef.reference_text_content }
+    const finalText = (enrichedText || baseText || '').trim();
+    if (matchedRefs.length === 0 && !finalText) return null;
+    const primaryRef = matchedRefs[0];
+    return primaryRef
+      ? { ...primaryRef, reference_text_content: finalText || primaryRef.reference_text_content }
       : {
           id: `enriched-${currentResultItem.exam_id}`,
           exam_id: currentResultItem.exam_id,
@@ -1694,9 +1705,25 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
           gender,
           min_age_days: 0,
           max_age_days: 9125,
-          reference_text_content: enrichedText,
+          reference_text_content: finalText,
         };
   })();
+
+  const resolveFullReferenceSnapshotForCurrentResult = (): string | undefined => {
+    const candidate = matchedRefForCurrentResult?.reference_text_content?.trim();
+    if (candidate && !isGenericReferencePlaceholder(candidate)) {
+      return candidate;
+    }
+    const fromMatched = buildReferenceSnapshotFromRefs(currentResultItem?.matched_references).trim();
+    if (fromMatched && !isGenericReferencePlaceholder(fromMatched)) {
+      return fromMatched;
+    }
+    const existing = String(currentResultItem?.reference_snapshot || '').trim();
+    if (existing && !isGenericReferencePlaceholder(existing)) {
+      return existing;
+    }
+    return undefined;
+  };
 
   const normalizeRichHtmlForSave = (html: string): string | null => {
     const trimmed = String(html || '').trim();
@@ -1712,9 +1739,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         dynamic_content: sanitizeDynamicContent(dynamicValues),
         rich_report_html: normalizedRich,
         attachments,
-        reference_snapshot:
-          matchedRefForCurrentResult?.reference_text_content ||
-          currentResultItem.reference_snapshot,
+        reference_snapshot: resolveFullReferenceSnapshotForCurrentResult(),
       });
       await loadAllData();
       showToast(`Parâmetros de ${currentResultItem.exam_code || currentExamMeta?.code || 'exame'} salvos com sucesso!`);
@@ -1731,9 +1756,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       const currentId = currentResultItem?.id;
       const cleanedDynamicValues = sanitizeDynamicContent(dynamicValues);
       const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
-      const resolvedRefSnapshot =
-        matchedRefForCurrentResult?.reference_text_content ||
-        currentResultItem?.reference_snapshot;
+      const resolvedRefSnapshot = resolveFullReferenceSnapshotForCurrentResult();
 
       if (currentResultItem) {
         await api.saveExamResult(currentOrder.id, currentResultItem.id, {

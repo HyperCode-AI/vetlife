@@ -90,9 +90,34 @@ export function formatAgeLabel(ageDays?: number, birthDate?: string): string {
 
 const GENERIC_SPECIES_VALUES = new Set(['', 'todos', 'todas', 'ambos', 'geral']);
 
+function normalizeSpeciesKey(species: string | undefined | null): string {
+  const s = String(species || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (s === 'canina' || s === 'cao' || s === 'caes') return 'canino';
+  if (s === 'felina' || s === 'gato' || s === 'gata' || s === 'gatos') return 'felino';
+  if (s === 'equina' || s === 'cavalo' || s === 'egua') return 'equino';
+  if (s === 'bovina') return 'bovino';
+  return s;
+}
+
+function normalizeGenderKey(gender: string | undefined | null): string {
+  const g = String(gender || 'ambos')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (!g || g === 'ambos' || g === 'todos' || g === 'a') return 'AMBOS';
+  if (g === 'm' || g === 'macho') return 'M';
+  if (g === 'f' || g === 'femea') return 'F';
+  return g.toUpperCase();
+}
+
 function isSpeciesCompatible(refSpecies: string | undefined | null, targetSpecies: string): boolean {
-  const rSpec = String(refSpecies || '').trim().toLowerCase();
-  const tSpec = String(targetSpecies || '').trim().toLowerCase();
+  const rSpec = normalizeSpeciesKey(refSpecies);
+  const tSpec = normalizeSpeciesKey(targetSpecies);
   if (!tSpec) return true;
   return GENERIC_SPECIES_VALUES.has(rSpec) || rSpec === tSpec;
 }
@@ -109,10 +134,10 @@ export function resolveReferencesForPatient(
   );
   if (examRefs.length === 0) return [];
 
-  const normGender = (gender || 'Ambos').trim().toUpperCase();
+  const normGender = normalizeGenderKey(gender);
 
   const exactMatches = examRefs.filter((r) => {
-    const rGender = (r.gender || 'Ambos').trim().toUpperCase();
+    const rGender = normalizeGenderKey(r.gender);
     const genderMatch = rGender === 'AMBOS' || rGender === normGender;
     const ageMatch = ageDays >= r.min_age_days && ageDays <= r.max_age_days;
     return genderMatch && ageMatch;

@@ -50,18 +50,47 @@ export class ReferenceResolverService {
     };
   }
 
+  private normalizeSpecies(raw: string | undefined): string {
+    const cleaned = String(raw || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toLowerCase();
+    if (!cleaned || ['todos', 'todas', 'ambos', 'geral'].includes(cleaned)) {
+      return '';
+    }
+    if (['canino', 'canina', 'cao', 'cachorro', 'cadela'].includes(cleaned)) return 'canino';
+    if (['felino', 'felina', 'gato', 'gata'].includes(cleaned)) return 'felino';
+    if (['equino', 'equina', 'cavalo', 'egua'].includes(cleaned)) return 'equino';
+    if (['bovino', 'bovina'].includes(cleaned)) return 'bovino';
+    return cleaned;
+  }
+
+  private normalizeGender(raw: string | undefined): 'M' | 'F' | 'AMBOS' {
+    const cleaned = String(raw || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toUpperCase();
+    if (!cleaned || cleaned === 'AMBOS' || cleaned === 'TODOS' || cleaned === 'TODAS') {
+      return 'AMBOS';
+    }
+    if (cleaned === 'M' || cleaned === 'MACHO' || cleaned === 'MASCULINO') {
+      return 'M';
+    }
+    if (cleaned === 'F' || cleaned === 'FEMEA' || cleaned === 'FEMININO') {
+      return 'F';
+    }
+    return 'AMBOS';
+  }
+
   private isSpeciesCompatible(
     refSpeciesRaw: string | undefined,
     patientSpeciesRaw: string
   ): boolean {
-    const refSpecies = String(refSpeciesRaw || '').trim().toLowerCase();
-    const patientSpecies = String(patientSpeciesRaw || '').trim().toLowerCase();
-    if (
-      !refSpecies ||
-      refSpecies === 'todos' ||
-      refSpecies === 'todas' ||
-      refSpecies === 'ambos'
-    ) {
+    const refSpecies = this.normalizeSpecies(refSpeciesRaw);
+    const patientSpecies = this.normalizeSpecies(patientSpeciesRaw);
+    if (!refSpecies) {
       return true;
     }
     if (!patientSpecies) {
@@ -76,7 +105,7 @@ export class ReferenceResolverService {
     gender: string,
     ageDays: number
   ): ExamReference[] {
-    const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
+    const normalizedGender = this.normalizeGender(gender);
 
     // REGRA VETERINÁRIA CRÍTICA: NUNCA permitir fallback para outra espécie!
     const sameSpeciesRefs = refs.filter((ref) =>
@@ -87,8 +116,9 @@ export class ReferenceResolverService {
     }
 
     const exactMatches = sameSpeciesRefs.filter((ref) => {
+      const refGender = this.normalizeGender(ref.gender);
       const genderMatch =
-        ref.gender === 'Ambos' || (ref.gender || '').toUpperCase() === normalizedGender;
+        refGender === 'AMBOS' || normalizedGender === 'AMBOS' || refGender === normalizedGender;
       const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
       return genderMatch && ageMatch;
     });
@@ -182,15 +212,16 @@ export class ReferenceResolverService {
     // e complementa com referências individuais compatíveis (mesma espécie/sexo/idade) cadastradas
     // em outros exames do catálogo (ex.: ALT/TGP e CREATININA individuais para o perfil [01CAT]).
     const baseSnapshot = combined.length > 0 ? this.buildReferenceSnapshotText(combined) : '';
-    const normalizedGender = (gender || 'Ambos').trim().toUpperCase();
+    const normalizedGender = this.normalizeGender(gender);
 
     const otherRefs = allReferences.filter((ref) => {
       if (ref.exam_id === examId) return false;
       const content = sanitizeReferenceText(String(ref.reference_text_content || ''));
       if (!content || /[|\n;]/.test(content)) return false;
       const speciesMatch = this.isSpeciesCompatible(ref.species, species);
+      const refGender = this.normalizeGender(ref.gender);
       const genderMatch =
-        ref.gender === 'Ambos' || (ref.gender || '').toUpperCase() === normalizedGender;
+        refGender === 'AMBOS' || normalizedGender === 'AMBOS' || refGender === normalizedGender;
       const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
       return speciesMatch && genderMatch && ageMatch;
     });

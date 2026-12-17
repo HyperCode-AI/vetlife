@@ -541,27 +541,38 @@ function splitPipeReferenceLines(
 }
 
 function resolveResultReferenceSnapshot(res: NonNullable<Order['results']>[number]): string {
-  if (res.reference_snapshot && res.reference_snapshot.trim()) {
-    return res.reference_snapshot.trim();
+  const fromMatchedList =
+    Array.isArray(res.matched_references) && res.matched_references.length > 0
+      ? res.matched_references
+          .filter((ref) => ref?.reference_text_content && ref.reference_text_content.trim())
+          .map((ref) => {
+            const rangeLabel = `${ref.species} | Sexo: ${ref.gender} | Idade: ${ref.min_age_days} a ${ref.max_age_days} dias`;
+            const content = ref.reference_text_content.trim();
+            const paramName = String(ref.parameter_name || '').trim();
+            const isMultiOrKeyed = /[|\n;:]/.test(content);
+            const formatted = paramName && !isMultiOrKeyed ? `${paramName}: ${content}` : content;
+            return `[${rangeLabel}] ${formatted}`;
+          })
+          .join('\n')
+          .trim()
+      : '';
+
+  if (fromMatchedList) {
+    return fromMatchedList;
   }
+
+  const rawSnap = typeof res.reference_snapshot === 'string' ? res.reference_snapshot.trim() : '';
+  const isGenericFallback = /^valores de refer[eê]ncia padr[aã]o\b/i.test(rawSnap);
+  if (rawSnap && !isGenericFallback) {
+    return rawSnap;
+  }
+
   const singleRef = (res as any).matched_reference?.reference_text_content;
   if (typeof singleRef === 'string' && singleRef.trim()) {
     return singleRef.trim();
   }
-  if (Array.isArray(res.matched_references) && res.matched_references.length > 0) {
-    return res.matched_references
-      .filter((ref) => ref?.reference_text_content && ref.reference_text_content.trim())
-      .map((ref) => {
-        const rangeLabel = `${ref.species} | Sexo: ${ref.gender} | Idade: ${ref.min_age_days} a ${ref.max_age_days} dias`;
-        const content = ref.reference_text_content.trim();
-        const paramName = String(ref.parameter_name || '').trim();
-        const isMultiOrKeyed = /[|\n;:]/.test(content);
-        const formatted = paramName && !isMultiOrKeyed ? `${paramName}: ${content}` : content;
-        return `[${rangeLabel}] ${formatted}`;
-      })
-      .join('\n');
-  }
-  return '';
+
+  return rawSnap;
 }
 
 function formatOrderDateBr(iso?: string | null): string {

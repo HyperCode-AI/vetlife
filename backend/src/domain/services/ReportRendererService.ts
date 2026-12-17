@@ -514,49 +514,73 @@ export function resolveSideBySideReference(
     }
   }
 
-  const raw = sanitizeReferenceText(
-    String(referenceSnapshot || '').replace(/\[[^\]]*\]/g, '\n')
-  );
+  const matchFromRawText = (rawSource: string): string => {
+    const raw = sanitizeReferenceText(String(rawSource || '').replace(/\[[^\]]*\]/g, '\n'));
+    if (!raw || /^valores de refer[eê]ncia padr[aã]o\b/i.test(raw)) return '—';
 
-  if (!raw || /^valores de refer[eê]ncia padr[aã]o\b/i.test(raw)) return '—';
+    const segments = expandInlineReferenceSegments(raw);
+    if (segments.length === 0) {
+      return '—';
+    }
 
-  const segments = expandInlineReferenceSegments(raw);
-
-  if (segments.length === 0) {
-    return '—';
-  }
-
-  if (segments.length === 1) {
-    const parsed = splitSegmentHeaderAndValue(segments[0]);
-    if (parsed.hasExplicitSeparator) {
-      if (scoreHeaderMatch(fieldName, fieldLabel, parsed.header) >= 55) {
-        return parsed.value || '—';
+    if (segments.length === 1) {
+      const parsed = splitSegmentHeaderAndValue(segments[0]);
+      if (parsed.hasExplicitSeparator) {
+        if (scoreHeaderMatch(fieldName, fieldLabel, parsed.header) >= 55) {
+          return parsed.value || '—';
+        }
+        // Se o segmento único tem um cabeçalho explícito de OUTRO parâmetro conhecido, não vazar
+        const headerMatchesOtherKnownParam = PARAMETER_ALIAS_GROUPS.some((group) =>
+          group.some((alias) => alias.length >= 3 && containsWholePhrase(normalizeParameterKey(parsed.header), alias))
+        );
+        if (headerMatchesOtherKnownParam) {
+          return '—';
+        }
       }
-      // Se o segmento único tem um cabeçalho explícito de OUTRO parâmetro conhecido, não vazar
-      const headerMatchesOtherKnownParam = PARAMETER_ALIAS_GROUPS.some((group) =>
-        group.some((alias) => alias.length >= 3 && containsWholePhrase(normalizeParameterKey(parsed.header), alias))
-      );
-      if (headerMatchesOtherKnownParam) {
-        return '—';
+      return segments[0];
+    }
+
+    let bestScore = 0;
+    let bestValue = '';
+
+    for (const seg of segments) {
+      const { header, value, hasExplicitSeparator } = splitSegmentHeaderAndValue(seg);
+      const score = scoreHeaderMatch(fieldName, fieldLabel, header);
+      if (score >= 55 && score > bestScore) {
+        bestScore = score;
+        bestValue = hasExplicitSeparator ? value || '—' : seg;
       }
     }
-    return segments[0];
+
+    return bestValue || '—';
+  };
+
+  // 2. Tenta extrair do referenceSnapshot principal
+  const fromSnapshot = matchFromRawText(String(referenceSnapshot || ''));
+  if (fromSnapshot !== '—') {
+    return fromSnapshot;
   }
 
-  let bestScore = 0;
-  let bestValue = '';
+  // 3. Fallback: se referenceSnapshot estiver vazio, genérico ou incompleto (ex.: Painel Misto cujo snapshot
+  //    antigo só tinha Bioquímica, ou Hemograma salvo com frase padrão), busca nos blocos de matchedReferences
+  if (Array.isArray(matchedReferences) && matchedReferences.length > 0) {
+    const consolidatedFromMatched = matchedReferences
+      .map((ref) => {
+        const content = sanitizeReferenceText(String(ref?.reference_text_content || ''));
+        if (!content) return '';
+        const paramName = String(ref?.parameter_name || '').trim();
+        const isMultiOrKeyed = /[|\n;:•]/.test(content);
+        return paramName && !isMultiOrKeyed ? `${paramName}: ${content}` : content;
+      })
+      .filter(Boolean)
+      .join('\n');
 
-  for (const seg of segments) {
-    const { header, value, hasExplicitSeparator } = splitSegmentHeaderAndValue(seg);
-    const score = scoreHeaderMatch(fieldName, fieldLabel, header);
-    if (score >= 55 && score > bestScore) {
-      bestScore = score;
-      bestValue = hasExplicitSeparator ? value || '—' : seg;
+    if (consolidatedFromMatched) {
+      const fromMatched = matchFromRawText(consolidatedFromMatched);
+      if (fromMatched !== '—') {
+        return fromMatched;
+      }
     }
-  }
-
-  if (bestValue) {
-    return bestValue;
   }
 
   // NUNCA vazar o bloco inteiro multi-linha quando o parâmetro não tem correspondência
