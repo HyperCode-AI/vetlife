@@ -2500,7 +2500,43 @@ async function runCrudUnitTests(): Promise<void> {
     console.log('✅ [23/23] Unit Test: Precedência matched_references no Hemograma/Painel Misto + normalização espécie/sexo');
   }
 
-  console.log('\n🎉 TODOS OS 23 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 24. ROUND 13: getNextProtocolCode() leve em createOrder + geração imediata de etiquetas
+  // =========================================================================
+  {
+    const nextProto = await repo.getNextProtocolCode();
+    assert.ok(/^VET-2026-\d{4,}$/.test(nextProto), 'getNextProtocolCode deve retornar formato VET-2026-XXXX');
+
+    const allExams24 = await examUC.listExams();
+    const hemo057 = allExams24.find((e) => e.code === '057') || allExams24[0];
+    const allOrders24 = await orderUC.listOrders();
+    const createdOrd24 = await orderUC.createOrder({
+      vet_id: allOrders24[0].vet_id,
+      patient_id: allOrders24[0].patient_id,
+      exam_ids: [hemo057.id],
+      notes: 'Teste Round 13 protocolo leve e etiquetas',
+    });
+
+    assert.strictEqual(
+      createdOrd24.protocol_code,
+      nextProto,
+      'createOrder deve usar o protocolo sequencial gerado por getNextProtocolCode()'
+    );
+    assert.ok(
+      (createdOrd24.results || []).length === 1 && createdOrd24.results![0].exam?.code === hemo057.code,
+      'createOrder deve retornar pedido hidratado com exam para exibição e etiquetas imediatas'
+    );
+
+    const labels24 = await orderUC.generateOrderLabels(createdOrd24.id);
+    assert.ok(
+      labels24.total_labels >= 1 && labels24.labels[0].exam_code === hemo057.code,
+      'generateOrderLabels deve gerar etiquetas imediatamente após createOrder com código/nome do exame'
+    );
+
+    console.log('✅ [24/24] Unit Test: getNextProtocolCode() leve em createOrder + geração imediata de etiquetas');
+  }
+
+  console.log('\n🎉 TODOS OS 24 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

@@ -2702,6 +2702,10 @@ export const api = {
     return Array.isArray(remote) ? remote : [];
   },
 
+  async getOrderById(orderId: string): Promise<Order> {
+    return request<Order>(`/orders/${encodeURIComponent(orderId)}`);
+  },
+
   async getVetOrders(_vetId?: string): Promise<Order[]> {
     const remote = await request<Order[]>('/vet/orders');
     return Array.isArray(remote) ? remote : [];

@@ -272,6 +272,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [attachments, setAttachments] = useState<ExamAttachment[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('tpl-default-01');
   const [isReleasingReport, setIsReleasingReport] = useState<boolean>(false);
+  const hydratedDetailOrderIdsRef = React.useRef<Set<string>>(new Set());
 
   const [editingExamId, setEditingExamId] = useState<string | null>(null);
   const [examSearchQuery, setExamSearchQuery] = useState<string>('');
@@ -1168,29 +1169,39 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     }
   };
 
+  const enrichLabelsWithExamMaterial = (lbls: CollectionLabel[]): CollectionLabel[] => {
+    const byCode = new Map(
+      exams.map((ex) => [String(ex.code || '').trim().toUpperCase(), ex])
+    );
+    return lbls.map((lbl) => {
+      if (lbl.report_material && lbl.report_material.trim()) return lbl;
+      const matched = byCode.get(String(lbl.exam_code || '').trim().toUpperCase());
+      return matched?.report_material
+        ? { ...lbl, report_material: matched.report_material }
+        : lbl;
+    });
+  };
+
   const renderOrderQuickActions = (ord: Order, compact = false) => {
     const pad = compact ? 'px-2.5 py-1 text-[11px]' : 'px-2.5 py-1.5 text-[11px]';
     const iconSize = 'w-3 h-3';
-
-    const enrichLabelsWithExamMaterial = (lbls: CollectionLabel[]): CollectionLabel[] => {
-      const byCode = new Map(
-        exams.map((ex) => [String(ex.code || '').trim().toUpperCase(), ex])
-      );
-      return lbls.map((lbl) => {
-        if (lbl.report_material && lbl.report_material.trim()) return lbl;
-        const matched = byCode.get(String(lbl.exam_code || '').trim().toUpperCase());
-        return matched?.report_material
-          ? { ...lbl, report_material: matched.report_material }
-          : lbl;
-      });
-    };
 
     const labelsBtn = (
       <button
         type="button"
         onClick={async () => {
-          const lbls = await api.getOrderLabels(ord);
-          setLabelsModal({ order: ord, labels: enrichLabelsWithExamMaterial(lbls) });
+          try {
+            const lbls = await api.getOrderLabels(ord);
+            const enriched = enrichLabelsWithExamMaterial(lbls);
+            if (enriched.length === 0) {
+              showToast('Nenhuma etiqueta disponível para os exames deste atendimento.');
+              return;
+            }
+            setLabelsModal({ order: ord, labels: enriched });
+          } catch (err: any) {
+            console.error('[VetLife] Falha ao carregar etiquetas do atendimento:', err);
+            showToast(err?.message || 'Não foi possível carregar as etiquetas no momento.');
+          }
         }}
         className={`${pad} rounded-[980px] bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer`}
       >
@@ -1269,42 +1280,65 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
   const loadAllData = async () => {
     const isAdminUser = user?.role === 'admin';
-    const [exList, ptList, refList, tplList, vetList, patList, ordList, opData, finData, sigList] = await Promise.all([
+    const [
+      exRes,
+      ptRes,
+      refRes,
+      tplRes,
+      vetRes,
+      patRes,
+      ordRes,
+      opRes,
+      finRes,
+      sigRes,
+    ] = await Promise.allSettled([
       api.getExams(),
-      isAdminUser ? api.getPriceTables().catch(() => []) : Promise.resolve([]),
+      isAdminUser ? api.getPriceTables() : Promise.resolve([]),
       api.getExamReferences(),
       api.getReportTemplates(),
       api.getVets(),
       api.getPatients(),
       api.getOrders(),
       api.getOperationalDashboard(),
-      isAdminUser ? api.getFinancialDashboard().catch(() => null) : Promise.resolve(null),
-      signaturesApi.list().catch(() => []),
+      isAdminUser ? api.getFinancialDashboard() : Promise.resolve(null),
+      signaturesApi.list(),
     ]);
-    setExams(exList);
-    setSignatures(sigList);
-    setPriceTables(ptList);
-    if (ptList.length > 0) {
-      const initialActiveId = resolveFirstActivePriceTableId(ptList, orderDate || getTodayIsoDate());
-      setSelectedTableId((prev) => prev || initialActiveId);
-      setPatientOrderTableId((prev) => prev || initialActiveId);
-    }
-    setReferences(refList);
-    setTemplates(tplList);
-    setVets(vetList);
-    setPatients(patList);
-    setOrders(ordList);
-    setOpStats(opData);
-    setFinStats(finData);
-    if (tplList.length > 0) {
-      const defaultTpl = tplList.find((t) => t.is_default) || tplList[0];
-      if (!editingTemplate) {
-        setEditingTemplate(defaultTpl);
+
+    if (exRes.status === 'fulfilled') setExams(exRes.value);
+    if (sigRes.status === 'fulfilled') setSignatures(sigRes.value);
+    if (ptRes.status === 'fulfilled') {
+      const ptList = ptRes.value;
+      setPriceTables(ptList);
+      if (ptList.length > 0) {
+        const initialActiveId = resolveFirstActivePriceTableId(ptList, orderDate || getTodayIsoDate());
+        setSelectedTableId((prev) => prev || initialActiveId);
+        setPatientOrderTableId((prev) => prev || initialActiveId);
       }
-      setSelectedTemplateId((prev) =>
-        tplList.some((t) => t.id === prev) ? prev : defaultTpl.id
-      );
     }
+    if (refRes.status === 'fulfilled') setReferences(refRes.value);
+    if (tplRes.status === 'fulfilled') {
+      const tplList = tplRes.value;
+      setTemplates(tplList);
+      if (tplList.length > 0) {
+        const defaultTpl = tplList.find((t) => t.is_default) || tplList[0];
+        if (!editingTemplate) {
+          setEditingTemplate(defaultTpl);
+        }
+        setSelectedTemplateId((prev) =>
+          tplList.some((t) => t.id === prev) ? prev : defaultTpl.id
+        );
+      }
+    }
+    if (vetRes.status === 'fulfilled') setVets(vetRes.value);
+    if (patRes.status === 'fulfilled') setPatients(patRes.value);
+    if (ordRes.status === 'fulfilled') {
+      hydratedDetailOrderIdsRef.current.clear();
+      setOrders(ordRes.value);
+    } else {
+      console.error('[VetLife] Falha ao carregar lista de atendimentos:', ordRes.reason);
+    }
+    if (opRes.status === 'fulfilled') setOpStats(opRes.value);
+    if (finRes.status === 'fulfilled') setFinStats(finRes.value);
     if (user?.role === 'admin') {
       try {
         const uList = await api.getUsers();
@@ -1363,6 +1397,27 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   };
 
   const currentOrder = orders.find((o) => o.id === selectedOrderId) || orders[0];
+  useEffect(() => {
+    if (activeTab !== 'launch' || launchSubView !== 'editor' || !currentOrder?.id) return;
+    const orderId = currentOrder.id;
+    if (hydratedDetailOrderIdsRef.current.has(orderId)) return;
+    hydratedDetailOrderIdsRef.current.add(orderId);
+    let cancelled = false;
+    api
+      .getOrderById(orderId)
+      .then((detailed) => {
+        if (cancelled || !detailed?.id) return;
+        setOrders((prev) => prev.map((o) => (o.id === detailed.id ? detailed : o)));
+      })
+      .catch((err) => {
+        hydratedDetailOrderIdsRef.current.delete(orderId);
+        console.warn('[VetLife] Falha ao carregar detalhes completos do pedido:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, launchSubView, currentOrder?.id]);
+
   useEffect(() => {
     if (currentOrder && currentOrder.results && currentOrder.results.length > 0) {
       const exists = currentOrder.results.some((r) => r.id === selectedResultId);
@@ -1516,8 +1571,13 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         order_date: getTodayIsoDate(),
         notes: patientOrderNotes.trim(),
       });
-      const labels = await api.getOrderLabels(createdOrder);
-      setLabelsModal({ order: createdOrder, labels });
+      setOrders((prev) => [createdOrder, ...prev.filter((o) => o.id !== createdOrder.id)]);
+      try {
+        const labels = await api.getOrderLabels(createdOrder);
+        setLabelsModal({ order: createdOrder, labels: enrichLabelsWithExamMaterial(labels) });
+      } catch (lblErr: any) {
+        console.error('[VetLife] Falha ao gerar etiquetas após cadastro de paciente:', lblErr);
+      }
       showToast(
         `Paciente "${savedPatient.name}" salvo e atendimento ${createdOrder.protocol_code} gerado!`
       );
@@ -1635,14 +1695,27 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       }
     }
 
-    const labels = await api.getOrderLabels(created);
-    await loadAllData();
-    setLabelsModal({ order: created, labels });
+    setOrders((prev) => [created, ...prev.filter((o) => o.id !== created.id)]);
+    let generatedLabels: CollectionLabel[] = [];
+    try {
+      const labels = await api.getOrderLabels(created);
+      generatedLabels = enrichLabelsWithExamMaterial(labels);
+    } catch (lblErr: any) {
+      console.error('[VetLife] Falha ao gerar etiquetas após criar atendimento:', lblErr);
+      showToast(
+        lblErr?.message ||
+          `Atendimento ${created.protocol_code} registrado, mas não foi possível abrir as etiquetas automaticamente.`
+      );
+    }
     handleCloseOrderModal();
     setRoutineSubTab('list');
-    showToast(
-      `Atendimento ${created.protocol_code} registrado com sucesso! Etiquetas de coleta geradas.`
-    );
+    if (generatedLabels.length > 0) {
+      setLabelsModal({ order: created, labels: generatedLabels });
+      showToast(
+        `Atendimento ${created.protocol_code} registrado com sucesso! Etiquetas de coleta geradas.`
+      );
+    }
+    void loadAllData().catch(() => undefined);
   };
 
   const currentResultItem = currentOrder?.results?.find((r) => r.id === selectedResultId);

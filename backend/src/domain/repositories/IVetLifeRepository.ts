@@ -110,6 +110,7 @@ export interface IOrderRepository {
   }): Promise<Order[]>;
   findOrderById(id: string): Promise<Order | null>;
   findOrderByProtocolCode(protocolCode: string): Promise<Order | null>;
+  getNextProtocolCode(): Promise<string>;
   createOrder(
     orderData: Omit<Order, 'id' | 'created_at' | 'results' | 'patient' | 'vet'>,
     resultsData: Array<Omit<ExamResult, 'id' | 'order_id'>>

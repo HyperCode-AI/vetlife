@@ -196,11 +196,11 @@ export class OrderAndRoutineUseCases {
     const vet =
       (input.vet_id ? vets.find((v) => v.id === input.vet_id) : vets[0]) || vets[0];
 
-    const [priceTables, exams, allRefs, existingOrders] = await Promise.all([
+    const [priceTables, exams, allRefs, protocolCode] = await Promise.all([
       this.repo.listPriceTables(),
       this.repo.listExams(),
       this.repo.listExamReferences(),
-      this.repo.listOrders(),
+      this.repo.getNextProtocolCode(),
     ]);
 
     // RN-04: Respect active price table based on request date and partner clinic
@@ -211,14 +211,6 @@ export class OrderAndRoutineUseCases {
       vet?.clinic_name,
       input.price_table_id
     );
-
-    const maxSeq = existingOrders.reduce((max, o) => {
-      const m = String(o.protocol_code || '').match(/(\d+)$/);
-      const num = m ? Number(m[1]) : 0;
-      return num > max ? num : max;
-    }, existingOrders.length);
-    const nextSeq = maxSeq + 1;
-    const protocolCode = `VET-2026-${String(nextSeq).padStart(4, '0')}`;
 
     let totalAmount = 0;
     const resultsPayload: Array<Omit<ExamResult, 'id' | 'order_id'>> = [];
