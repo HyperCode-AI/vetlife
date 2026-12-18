@@ -438,7 +438,28 @@ const REFERENCE_ALIAS_GROUPS: string[][] = [
   ['glicose', 'glicemia'],
   ['calcio', 'ca'],
   ['fosforo', 'p'],
+  ['acido urico', 'urato'],
 ];
+
+const SECTION_HEADER_PREFIXES = new Set([
+  'hemograma',
+  'eritrograma',
+  'leucograma',
+  'plaquetas',
+  'bioquimico',
+  'bioquimicos',
+  'bioquimica',
+  'perfil bioquimico',
+  'perfil renal',
+  'perfil hepatico',
+  'urinalise',
+  'exame fisico',
+  'exame quimico',
+  'sedimentoscopia',
+]);
+
+const NON_NUMERIC_DESCRIPTIVE_EXAM_RX =
+  /\b(cultura|urocultura|coprocultura|hemocultura|antibiograma|microbiolog\w*|bacteriolog\w*|micolog\w*|fung\w*|citolog\w*|histopatolog\w*|biopsia|anatomopatolog\w*|necropsia|raspado|swab)\b/i;
 
 const GENERIC_SINGLE_LINE_PREFIXES = new Set([
   'referencia',
@@ -494,6 +515,69 @@ export function isDescriptiveReferenceField(fieldName: string, fieldLabel?: stri
   return candidates.some((cand) => DESCRIPTIVE_FIELD_PATTERNS.some((rx) => rx.test(cand)));
 }
 
+function hasQualifierConflict(textA: string, textB: string): boolean {
+  const a = normalizeReferenceTerm(textA);
+  const b = normalizeReferenceTerm(textB);
+  if (!a || !b) return false;
+
+  // 1. Bilirrubina: direta vs indireta vs total
+  const aIsBili = /\bbilirrubin\w*\b|\b(?:bd|bi|bt)\b/.test(a);
+  const bIsBili = /\bbilirrubin\w*\b|\b(?:bd|bi|bt)\b/.test(b);
+  if (aIsBili && bIsBili) {
+    const aDir = /\bdiret[ao]s?\b|\bbd\b/.test(a);
+    const bDir = /\bdiret[ao]s?\b|\bbd\b/.test(b);
+    const aInd = /\bindiret[ao]s?\b|\bbi\b/.test(a);
+    const bInd = /\bindiret[ao]s?\b|\bbi\b/.test(b);
+    const aTot = /\btota(?:l|is)\b|\bbt\b/.test(a);
+    const bTot = /\btota(?:l|is)\b|\bbt\b/.test(b);
+    if (aDir !== bDir) return true;
+    if (aInd !== bInd) return true;
+    if ((aTot && (bDir || bInd)) || (bTot && (aDir || aInd))) return true;
+  }
+
+  // 2. Cálcio: iônico vs total
+  const aIsCalc = /\bcalcio\b|\bca\b/.test(a);
+  const bIsCalc = /\bcalcio\b|\bca\b/.test(b);
+  if (aIsCalc && bIsCalc) {
+    const aIon = /\bionic[ao]s?\b|\bionizad[ao]s?\b/.test(a);
+    const bIon = /\bionic[ao]s?\b|\bionizad[ao]s?\b/.test(b);
+    if (aIon !== bIon) return true;
+  }
+
+  // 3. T4: livre vs total
+  const aIsT4 = /\bt4\b|\bft4\b|\btt4\b|\btiroxina\b/.test(a);
+  const bIsT4 = /\bt4\b|\bft4\b|\btt4\b|\btiroxina\b/.test(b);
+  if (aIsT4 && bIsT4) {
+    const aLivre = /\blivres?\b|\bfree\b|\bft4\b/.test(a);
+    const bLivre = /\blivres?\b|\bfree\b|\bft4\b/.test(b);
+    if (aLivre !== bLivre) return true;
+  }
+
+  // 4. Colesterol: hdl / ldl / vldl vs total
+  const aIsCol = /\bcolesterol\b|\bhdl\b|\bldl\b|\bvldl\b/.test(a);
+  const bIsCol = /\bcolesterol\b|\bhdl\b|\bldl\b|\bvldl\b/.test(b);
+  if (aIsCol && bIsCol) {
+    const aHdl = /\bhdl\b/.test(a);
+    const bHdl = /\bhdl\b/.test(b);
+    const aLdl = /\bldl\b/.test(a);
+    const bLdl = /\bldl\b/.test(b);
+    const aVldl = /\bvldl\b/.test(a);
+    const bVldl = /\bvldl\b/.test(b);
+    if (aHdl !== bHdl || aLdl !== bLdl || aVldl !== bVldl) return true;
+  }
+
+  // 5. Proteína: plasmática vs total
+  const aIsProt = /\bproteina\w*\b|\bppt\b|\bpt\b/.test(a);
+  const bIsProt = /\bproteina\w*\b|\bppt\b|\bpt\b/.test(b);
+  if (aIsProt && bIsProt) {
+    const aPlas = /\bplasmatic[ao]s?\b|\bppt\b/.test(a);
+    const bPlas = /\bplasmatic[ao]s?\b|\bppt\b/.test(b);
+    if (aPlas !== bPlas) return true;
+  }
+
+  return false;
+}
+
 function buildParameterMatchTerms(fieldName: string, fieldLabel: string): string[] {
   const terms = new Set<string>();
 
@@ -514,8 +598,9 @@ function buildParameterMatchTerms(fieldName: string, fieldLabel: string): string
     }
 
     // Strip trailing % / abs / rel qualifiers for base analyte matching
+    // (Never strip "total"/"totais" so fractions like Bilirrubina Total/Direta/Indireta never collapse)
     const strippedQual = norm
-      .replace(/\b(pct|rel|relativo|abs|absoluto|absoluta|total|totais)\b/g, ' ')
+      .replace(/\b(pct|rel|relativo|abs|absoluto|absoluta)\b/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     if (strippedQual && strippedQual.length >= 3) {
@@ -526,10 +611,15 @@ function buildParameterMatchTerms(fieldName: string, fieldLabel: string): string
   addTerm(fieldLabel);
   addTerm(fieldName.replace(/_/g, ' '));
 
-  // Expand with clinical alias groups
+  // Expand with clinical alias groups (respecting mutual-exclusion qualifiers)
   const snapshot = Array.from(terms);
   for (const group of REFERENCE_ALIAS_GROUPS) {
     const normGroup = group.map(normalizeReferenceTerm);
+    const hasConflictWithGroup = snapshot.some((t) =>
+      normGroup.some((g) => hasQualifierConflict(t, g))
+    );
+    if (hasConflictWithGroup) continue;
+
     const hasOverlap = snapshot.some(
       (t) =>
         normGroup.includes(t) ||
@@ -554,6 +644,11 @@ function headerMatchesParameter(segHeaderRaw: string, matchTerms: string[]): boo
   const headerCompact = compactAbbreviation(segHeaderRaw);
   if (!headerNorm && !headerCompact) return false;
 
+  // Reject immediately if any qualifier conflicts (e.g. Bilirrubina Direta vs Total, Cálcio Iônico vs Total)
+  if (matchTerms.some((term) => term && hasQualifierConflict(headerNorm, term))) {
+    return false;
+  }
+
   const headerVariants = new Set<string>([
     headerNorm,
     headerCompact,
@@ -576,6 +671,80 @@ function headerMatchesParameter(segHeaderRaw: string, matchTerms: string[]): boo
   return false;
 }
 
+function textMentionsKnownOtherParameter(textRaw: string, matchTerms: string[]): boolean {
+  const normText = normalizeReferenceTerm(textRaw);
+  if (!normText) return false;
+  if (headerMatchesParameter(normText, matchTerms)) return false;
+
+  for (const group of REFERENCE_ALIAS_GROUPS) {
+    for (const aliasRaw of group) {
+      const alias = normalizeReferenceTerm(aliasRaw);
+      if (alias.length < 4) continue;
+      const rx = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(alias)}(?:$|[^a-z0-9])`, 'i');
+      if (rx.test(normText)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function splitReferenceIntoSegments(raw: string): string[] {
+  const isEmpty = (val: string) => {
+    const t = val.trim();
+    return !t || /^[\s\-–—:._|·•,]+$/.test(t);
+  };
+
+  const primaryPieces = raw
+    .split(/\||;|\n|•/)
+    .map((s) => s.trim())
+    .filter((s) => !isEmpty(s));
+
+  const unwrapSectionPrefix = (seg: string): string => {
+    let cur = seg.trim();
+    for (let pass = 0; pass < 2; pass++) {
+      const colonIdx = cur.indexOf(':');
+      if (colonIdx === -1) break;
+      const prefix = cur.slice(0, colonIdx).trim();
+      const rest = cur.slice(colonIdx + 1).trim();
+      if (
+        rest.includes(':') &&
+        (SECTION_HEADER_PREFIXES.has(normalizeReferenceTerm(prefix)) ||
+          GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(prefix)))
+      ) {
+        cur = rest;
+      } else {
+        break;
+      }
+    }
+    return cur;
+  };
+
+  const segments: string[] = [];
+  for (const piece of primaryPieces) {
+    // Split inline multi-parameter pairs on the same line (e.g. "Ureia: 21-60 mg/dL ALT (TGP): 21-102 U/L")
+    const colonLabels = piece.match(/[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\s-]{1,34}:(?=\s*[0-9<>≤≥A-Za-zÀ-ÿ])/g);
+    if (colonLabels && colonLabels.length >= 2) {
+      const splitInline = piece
+        .replace(
+          /(?<=[0-9%³²µLlgdm),])\s*,?\s+(?!(?:U\/L|UI\/L|m?g\/d?L|g\/L|fL|pg|mEq\/L|mmol\/L|ng\/mL|µg\/dL|ug\/dL|milh[oõ]es(?:\/mm[³3]|\/µL)?)\b)(?=[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\- ]{1,34}:\s*[0-9<>≤≥A-Za-zÀ-ÿ])/gi,
+          '\n'
+        )
+        .split('\n')
+        .map((s) => unwrapSectionPrefix(s.replace(/,\s*$/, '').trim()))
+        .filter((s) => !isEmpty(s));
+      segments.push(...splitInline);
+    } else {
+      const unwrapped = unwrapSectionPrefix(piece);
+      if (!isEmpty(unwrapped)) {
+        segments.push(unwrapped);
+      }
+    }
+  }
+
+  return segments;
+}
+
 export function resolveSideBySideReference(
   fieldName: string,
   fieldLabel: string,
@@ -594,20 +763,27 @@ export function resolveSideBySideReference(
   const matchTerms = buildParameterMatchTerms(fieldName, fieldLabel);
 
   // 1. Direct match against structured matched_references[].parameter_name when available
+  //    (ONLY for single-parameter references; multi-parameter blocks / HTML tables fall through to segment matching)
   if (Array.isArray(matchedReferences) && matchedReferences.length > 0) {
     for (const ref of matchedReferences) {
       const paramName = String(ref?.parameter_name || '').trim();
       const content = String(ref?.reference_text_content || '').trim();
       if (!paramName || !content) continue;
+      if (/<table\b/i.test(content)) continue;
+
+      const cleanContent = decodeHtmlEntities(
+        stripFormControlsToText(content).replace(/<[^>]+>/g, ' ')
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (isEmptyValue(cleanContent)) continue;
+
+      const isMultiSegment =
+        /[|\n;•]/.test(content) || splitReferenceIntoSegments(cleanContent).length > 1;
+      if (isMultiSegment) continue;
+
       if (headerMatchesParameter(paramName, matchTerms)) {
-        const cleanContent = decodeHtmlEntities(
-          stripFormControlsToText(content).replace(/<[^>]+>/g, ' ')
-        )
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (!isEmptyValue(cleanContent)) {
-          return cleanContent;
-        }
+        return cleanContent;
       }
     }
   }
@@ -636,39 +812,6 @@ export function resolveSideBySideReference(
     return '—';
   }
 
-function splitReferenceIntoSegments(raw: string): string[] {
-  const isEmpty = (val: string) => {
-    const t = val.trim();
-    return !t || /^[\s\-–—:._|·•,]+$/.test(t);
-  };
-
-  const primaryPieces = raw
-    .split(/\||;|\n|•/)
-    .map((s) => s.trim())
-    .filter((s) => !isEmpty(s));
-
-  const segments: string[] = [];
-  for (const piece of primaryPieces) {
-    // Split inline multi-parameter pairs on the same line (e.g. "Ureia: 21-60 mg/dL Creatinina: 0,5-1,5 mg/dL")
-    const colonLabels = piece.match(/[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\s-]{1,34}:(?=\s)/g);
-    if (colonLabels && colonLabels.length >= 2) {
-      const splitInline = piece
-        .replace(
-          /(?<=[0-9%³²µLlgdm),])\s*,?\s+(?!(?:U\/L|UI\/L|m?g\/d?L|g\/L|fL|pg|mEq\/L|mmol\/L|ng\/mL|µg\/dL|ug\/dL|milh[oõ]es(?:\/mm[³3]|\/µL)?)\b)(?=[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\- ]{1,34}:\s)/gi,
-          '\n'
-        )
-        .split('\n')
-        .map((s) => s.replace(/,\s*$/, '').trim())
-        .filter((s) => !isEmpty(s));
-      segments.push(...splitInline);
-    } else {
-      segments.push(piece);
-    }
-  }
-
-  return segments;
-}
-
   const segments = splitReferenceIntoSegments(raw);
 
   if (segments.length === 0) {
@@ -688,6 +831,27 @@ function splitReferenceIntoSegments(raw: string): string[] {
         return isEmptyValue(value) ? '—' : value;
       }
       // Single line explicitly labeled for a DIFFERENT parameter -> do not leak it
+      return '—';
+    }
+    // Guard single-segment fallback without colon so unrelated parameters never leak
+    if (matchTerms.some((term) => term && hasQualifierConflict(single, term))) {
+      return '—';
+    }
+    const numMatch = single.match(/^([^\d]+?)[\s–—=-]+(\d[\s\S]*)$/);
+    if (numMatch) {
+      const header = numMatch[1].trim();
+      const value = numMatch[2].trim();
+      if (headerMatchesParameter(header, matchTerms)) {
+        return isEmptyValue(value) ? '—' : value;
+      }
+      if (GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(header))) {
+        return isEmptyValue(value) ? '—' : value;
+      }
+      if (textMentionsKnownOtherParameter(header, matchTerms)) {
+        return '—';
+      }
+    }
+    if (textMentionsKnownOtherParameter(single, matchTerms)) {
       return '—';
     }
     return single;
@@ -711,7 +875,8 @@ function splitReferenceIntoSegments(raw: string): string[] {
       const secondColonIdx = rest.indexOf(':');
       if (
         secondColonIdx !== -1 &&
-        GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(firstHeader))
+        (GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(firstHeader)) ||
+          SECTION_HEADER_PREFIXES.has(normalizeReferenceTerm(firstHeader)))
       ) {
         segHeader = rest.slice(0, secondColonIdx).trim();
         extracted = rest.slice(secondColonIdx + 1).trim();
@@ -765,11 +930,20 @@ export function enrichReferenceSnapshotWithIndividualExams(
     return baseSnapshot;
   }
 
+  const normalizeLineForDedup = (line: string): string =>
+    String(line || '')
+      .replace(/^\[[^\]]+\]\s*/g, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+
   let effective = String(baseSnapshot || '').trim();
   const seenLines = new Set(
     effective
       .split(/\r?\n/)
-      .map((l) => l.trim())
+      .map((l) => normalizeLineForDedup(l))
       .filter(Boolean)
   );
 
@@ -785,41 +959,64 @@ export function enrichReferenceSnapshotWithIndividualExams(
     hasHemoFieldConfigured || normCurrentName.includes('hemograma');
 
   if (panelIncludesHemograma) {
-    const hemoCatalogExam =
-      allExams.find(
-        (ex) =>
-          ex.id !== currentExamId &&
-          ['057', '200', 'HEMO-01'].includes(String(ex.code || '').trim().toUpperCase())
-      ) ||
-      allExams.find((ex) => {
-        if (ex.id === currentExamId) return false;
-        const n = String(ex.name || '')
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .toLowerCase();
-        return n.includes('hemograma') && !MIXED_PANEL_NAME_RX.test(n);
-      });
+    // Skip appending [057] if baseSnapshot already covers core Hemograma parameters
+    const coreHemoChecks: Array<[string, string]> = [
+      ['hemacias', 'Hemácias'],
+      ['hemoglobina', 'Hemoglobina'],
+      ['hematocrito', 'Hematócrito'],
+      ['leucocitos_totais', 'Leucócitos Totais'],
+    ];
+    const coveredHemoCount = effective
+      ? coreHemoChecks.filter(
+          ([k, label]) => resolveSideBySideReference(k, label, effective) !== '—'
+        ).length
+      : 0;
 
-    if (hemoCatalogExam) {
-      const hemoRefs = resolveReferencesForPatient(
-        allReferences,
-        hemoCatalogExam.id,
-        species,
-        gender,
-        ageDays
-      );
-      const hemoText = buildReferenceSnapshotFromRefs(hemoRefs);
-      if (hemoText) {
-        const hemoLines = hemoText
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter((l) => l && !seenLines.has(l));
-        if (hemoLines.length > 0) {
-          hemoLines.forEach((l) => seenLines.add(l));
-          effective = effective ? `${effective}\n${hemoLines.join('\n')}` : hemoLines.join('\n');
+    if (coveredHemoCount < 3) {
+      const hemoCatalogExam =
+        allExams.find(
+          (ex) =>
+            ex.id !== currentExamId &&
+            ['057', '200', 'HEMO-01'].includes(String(ex.code || '').trim().toUpperCase())
+        ) ||
+        allExams.find((ex) => {
+          if (ex.id === currentExamId) return false;
+          const n = String(ex.name || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase();
+          return n.includes('hemograma') && !MIXED_PANEL_NAME_RX.test(n);
+        });
+
+      if (hemoCatalogExam) {
+        const hemoRefs = resolveReferencesForPatient(
+          allReferences,
+          hemoCatalogExam.id,
+          species,
+          gender,
+          ageDays
+        );
+        const hemoText = buildReferenceSnapshotFromRefs(hemoRefs);
+        if (hemoText) {
+          const hemoLines = hemoText
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => {
+              const dedupKey = normalizeLineForDedup(l);
+              return Boolean(dedupKey) && !seenLines.has(dedupKey);
+            });
+          if (hemoLines.length > 0) {
+            hemoLines.forEach((l) => seenLines.add(normalizeLineForDedup(l)));
+            effective = effective ? `${effective}\n${hemoLines.join('\n')}` : hemoLines.join('\n');
+          }
         }
       }
     }
+  }
+
+  // Skip cross-exam individual analyte enrichment for Microbiology/Cultura/Citologia/Histopatologia exams
+  if (NON_NUMERIC_DESCRIPTIVE_EXAM_RX.test(normCurrentName)) {
+    return effective || baseSnapshot;
   }
 
   if (!inputFields || inputFields.length <= 1) {
@@ -840,6 +1037,7 @@ export function enrichReferenceSnapshotWithIndividualExams(
       if (ex.id === currentExamId) return false;
       const normExamName = normalizeReferenceTerm(ex.name);
       const compactExamName = compactAbbreviation(ex.name);
+      if (matchTerms.some((t) => hasQualifierConflict(normExamName, t))) return false;
       return matchTerms.some(
         (t) => t.length >= 3 && (normExamName === t || compactExamName === t)
       );
@@ -863,8 +1061,9 @@ export function enrichReferenceSnapshotWithIndividualExams(
     if (cleanIndiv && cleanIndiv !== '—') {
       const hasColon = /:/.test(cleanIndiv);
       const line = hasColon ? cleanIndiv : `${label}: ${cleanIndiv}`;
-      if (!seenLines.has(line)) {
-        seenLines.add(line);
+      const dedupKey = normalizeLineForDedup(line);
+      if (dedupKey && !seenLines.has(dedupKey)) {
+        seenLines.add(dedupKey);
         appendedLines.push(line);
       }
     }
@@ -1206,7 +1405,9 @@ export function renderHemogramaResultHtml(
   const fields = res.input_fields || res.exam?.input_fields || [];
   const consumedKeys = new Set<string>();
 
-  const findEntry = (aliases: string[]): { key: string; value: string; unit?: string } | null => {
+  const findEntry = (
+    aliases: string[]
+  ): { key: string; label?: string; value: string; unit?: string } | null => {
     for (const [k, v] of entries) {
       if (consumedKeys.has(k)) continue;
       const nk = normalizeFieldKey(k);
@@ -1214,14 +1415,60 @@ export function renderHemogramaResultHtml(
       const nl = fieldMeta?.field_label ? normalizeFieldKey(fieldMeta.field_label) : '';
       if (aliases.some((alias) => nk === alias || nl === alias)) {
         consumedKeys.add(k);
-        return { key: k, value: String(v), unit: fieldMeta?.unit };
+        return { key: k, label: fieldMeta?.field_label, value: String(v), unit: fieldMeta?.unit };
       }
     }
     return null;
   };
 
-  const examTitle = (res.exam_name || res.exam?.name || 'HEMOGRAMA COMPLETO').toUpperCase();
+  const formatValWithUnit = (val: string, unit?: string): string => {
+    const cleanVal = String(val || '').trim();
+    const cleanUnit = String(unit || '').trim();
+    if (!cleanVal) return '';
+    if (!cleanUnit) return cleanVal;
+    if (cleanVal.toLowerCase().includes(cleanUnit.toLowerCase())) return cleanVal;
+    return `${cleanVal} ${cleanUnit}`;
+  };
 
+  const examTitle = (res.exam_name || res.exam?.name || 'HEMOGRAMA COMPLETO').toUpperCase();
+  const refText =
+    res.reference_snapshot ||
+    buildReferenceSnapshotFromRefs(res.matched_references) ||
+    res.matched_reference?.reference_text_content ||
+    '';
+
+  const resolveHemoRefHtml = (fieldKey: string, fieldLabel: string): string => {
+    const rawRef = resolveSideBySideReference(fieldKey, fieldLabel, refText, res.matched_references);
+    return formatReferenceLinesHtml(rawRef) || '—';
+  };
+
+  const hemoBodyRows: string[] = [];
+  let zebraIdx = 0;
+
+  const pushSectionRow = (title: string) => {
+    zebraIdx = 0;
+    hemoBodyRows.push(`<tr style="background:#e6f4f4;">
+      <td colspan="4" style="padding:5px 10px;border:1px solid #cbd5e1;font-weight:800;color:#0b2240;letter-spacing:0.4px;font-size:10.5px;text-transform:uppercase;">${escapeHtmlText(title)}</td>
+    </tr>`);
+  };
+
+  const pushDataRow = (
+    label: string,
+    valueText: string,
+    absoluteText: string,
+    referenceHtml: string
+  ) => {
+    const rowBg = zebraIdx++ % 2 === 1 ? '#f8fbfb' : '#ffffff';
+    const formattedVal = escapeHtmlText(valueText).replace(/\r?\n/g, '<br/>');
+    hemoBodyRows.push(`<tr style="background:${rowBg};">
+      <td style="padding:5px 10px;font-weight:600;color:#0f172a;border:1px solid #cbd5e1;vertical-align:top;">${escapeHtmlText(label)}</td>
+      <td style="padding:5px 10px;font-weight:700;color:#0b2240;text-align:right;border:1px solid #cbd5e1;vertical-align:top;">${formattedVal}</td>
+      <td style="padding:5px 10px;font-weight:600;color:#0b2240;text-align:right;border:1px solid #cbd5e1;vertical-align:top;">${escapeHtmlText(absoluteText)}</td>
+      <td style="padding:5px 10px;color:#334155;font-size:11px;line-height:1.45;border:1px solid #cbd5e1;vertical-align:top;">${referenceHtml}</td>
+    </tr>`);
+  };
+
+  // 1. ERITROGRAMA
   const eritroItems: Array<{ label: string; aliases: string[]; defaultUnit: string }> = [
     { label: 'Hemácias', aliases: ['hemacias', 'eritrocitos', 'eritrocitos_hemacias', 'hemacia', 'eritrocito'], defaultUnit: '/mm³' },
     { label: 'Hemoglobina', aliases: ['hemoglobina', 'hb'], defaultUnit: 'g/dL' },
@@ -1231,21 +1478,11 @@ export function renderHemogramaResultHtml(
     { label: 'C.H.C.M.', aliases: ['chcm', 'c_h_c_m'], defaultUnit: '%' },
   ];
 
-  const hemoColGroup =
-    '<colgroup><col style="width:36%;"/><col style="width:18%;"/><col style="width:16%;"/><col style="width:30%;"/></colgroup>';
-  const hemoTableStyle = 'width:100%;border-collapse:collapse;table-layout:fixed;';
-
-  const eritroRows: string[] = [];
+  const foundEritro: Array<{ label: string; entry: { key: string; label?: string; value: string; unit?: string }; defaultUnit: string }> = [];
   for (const item of eritroItems) {
     const found = findEntry(item.aliases);
     if (found && found.value.trim() !== '') {
-      const unit = found.unit || item.defaultUnit;
-      eritroRows.push(`<tr>
-        <td style="padding:2px 8px 2px 14px;width:36%;color:#0f172a;font-size:12px;">${escapeHtmlText(item.label)}</td>
-        <td style="padding:2px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(found.value)}</td>
-        <td style="padding:2px 8px;width:16%;color:#334155;font-size:11.5px;text-align:left;">${escapeHtmlText(unit)}</td>
-        <td style="padding:2px 8px;width:30%;font-size:12px;text-align:right;"></td>
-      </tr>`);
+      foundEritro.push({ label: item.label, entry: found, defaultUnit: item.defaultUnit });
     }
   }
 
@@ -1259,8 +1496,35 @@ export function renderHemogramaResultHtml(
     'observacoes_morfologicas_da_lamina',
   ]);
 
-  const plaquetas = findEntry(['plaquetas', 'contagem_plaquetas', 'contagem_de_plaquetas']);
+  if (foundEritro.length > 0 || (eritroNote && eritroNote.value.trim() !== '')) {
+    pushSectionRow('ERITROGRAMA');
+    for (const item of foundEritro) {
+      const unit = item.entry.unit || item.defaultUnit;
+      pushDataRow(
+        item.label,
+        formatValWithUnit(item.entry.value, unit),
+        '',
+        resolveHemoRefHtml(item.entry.key, item.entry.label || item.label)
+      );
+    }
+    if (eritroNote && eritroNote.value.trim() !== '') {
+      pushDataRow(eritroNote.label || 'Observação Eritrograma', eritroNote.value.trim(), '', '—');
+    }
+  }
 
+  // 2. PLAQUETAS
+  const plaquetas = findEntry(['plaquetas', 'contagem_plaquetas', 'contagem_de_plaquetas']);
+  if (plaquetas && plaquetas.value.trim() !== '') {
+    pushSectionRow('PLAQUETAS');
+    pushDataRow(
+      'Plaquetas',
+      formatValWithUnit(plaquetas.value, plaquetas.unit || '/mm³'),
+      '',
+      resolveHemoRefHtml(plaquetas.key, plaquetas.label || 'Plaquetas')
+    );
+  }
+
+  // 3. LEUCOGRAMA
   const leucoTotal = findEntry(['leucocitos_totais', 'leucocitos', 'leucocitos_total']);
   const leucoTotalNum = leucoTotal ? parseBrNumber(leucoTotal.value) : null;
 
@@ -1273,42 +1537,13 @@ export function renderHemogramaResultHtml(
     { label: 'Basófilos', pctAliases: ['basofilos_pct', 'basofilos_rel', 'basofilos'], absAliases: ['basofilos_abs', 'basofilos_absoluto'] },
   ];
 
-  const leucoRows: string[] = [];
-  if (leucoTotal && leucoTotal.value.trim() !== '') {
-    leucoRows.push(`<tr>
-      <td style="padding:2px 8px 2px 14px;width:36%;color:#0f172a;font-size:12px;">Leucócitos Totais</td>
-      <td style="padding:2px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(leucoTotal.value)}</td>
-      <td style="padding:2px 8px;width:16%;color:#334155;font-size:11.5px;">${escapeHtmlText(leucoTotal.unit || '/mm³')}</td>
-      <td style="padding:2px 8px;width:30%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;"></td>
-    </tr>`);
-  }
-
-  for (const diff of leucoDiffs) {
-    const pctEntry = findEntry(diff.pctAliases);
-    const absEntry = findEntry(diff.absAliases);
-    if (!pctEntry && !absEntry) continue;
-
-    let absDisplay = absEntry?.value?.trim() || '';
-    if (!absDisplay && pctEntry && leucoTotalNum !== null) {
-      const pctNum = parseBrNumber(pctEntry.value);
-      if (pctNum !== null) {
-        absDisplay = formatBrInteger((leucoTotalNum * pctNum) / 100);
-      }
-    }
-
-    const absWithUnit = absDisplay
-      ? absDisplay.includes('/mm') || absDisplay.includes('/µL')
-        ? absDisplay
-        : `${absDisplay} /mm³`
-      : '';
-
-    leucoRows.push(`<tr>
-      <td style="padding:2px 8px 2px 14px;width:36%;color:#0f172a;font-size:12px;">${escapeHtmlText(diff.label)}</td>
-      <td style="padding:2px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(pctEntry?.value || '0')}</td>
-      <td style="padding:2px 8px;width:16%;color:#334155;font-size:11.5px;">%</td>
-      <td style="padding:2px 8px;width:30%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(absWithUnit)}</td>
-    </tr>`);
-  }
+  const foundDiffs = leucoDiffs
+    .map((diff) => ({
+      diff,
+      pctEntry: findEntry(diff.pctAliases),
+      absEntry: findEntry(diff.absAliases),
+    }))
+    .filter((item) => item.pctEntry || item.absEntry);
 
   const leucoNote = findEntry([
     'observacao_leucograma',
@@ -1317,22 +1552,106 @@ export function renderHemogramaResultHtml(
     'leucograma_obs',
   ]);
 
+  if (
+    (leucoTotal && leucoTotal.value.trim() !== '') ||
+    foundDiffs.length > 0 ||
+    (leucoNote && leucoNote.value.trim() !== '')
+  ) {
+    pushSectionRow('LEUCOGRAMA');
+
+    if (leucoTotal && leucoTotal.value.trim() !== '') {
+      pushDataRow(
+        'Leucócitos Totais',
+        formatValWithUnit(leucoTotal.value, leucoTotal.unit || '/mm³'),
+        '',
+        resolveHemoRefHtml(leucoTotal.key, leucoTotal.label || 'Leucócitos Totais')
+      );
+    }
+
+    for (const { diff, pctEntry, absEntry } of foundDiffs) {
+      let absDisplay = absEntry?.value?.trim() || '';
+      if (!absDisplay && pctEntry && leucoTotalNum !== null) {
+        const pctNum = parseBrNumber(pctEntry.value);
+        if (pctNum !== null) {
+          absDisplay = formatBrInteger((leucoTotalNum * pctNum) / 100);
+        }
+      }
+
+      const absWithUnit = absDisplay
+        ? absDisplay.includes('/mm') || absDisplay.includes('/µL') || absDisplay.includes('/uL')
+          ? absDisplay
+          : `${absDisplay} /mm³`
+        : '';
+
+      const pctDisplay = pctEntry?.value?.trim()
+        ? formatValWithUnit(pctEntry.value, '%')
+        : '—';
+
+      const relRef = resolveSideBySideReference(
+        pctEntry?.key || diff.pctAliases[0],
+        pctEntry?.label || `${diff.label} (%)`,
+        refText,
+        res.matched_references
+      );
+      const absRef = resolveSideBySideReference(
+        absEntry?.key || diff.absAliases[0],
+        absEntry?.label || `${diff.label} (/mm³)`,
+        refText,
+        res.matched_references
+      );
+      let combinedRef = relRef;
+      if (relRef === '—' && absRef !== '—') {
+        combinedRef = absRef;
+      } else if (relRef !== '—' && absRef !== '—' && relRef !== absRef) {
+        combinedRef = `${relRef} | ${absRef}`;
+      }
+
+      pushDataRow(diff.label, pctDisplay, absWithUnit, formatReferenceLinesHtml(combinedRef) || '—');
+    }
+
+    if (leucoNote && leucoNote.value.trim() !== '') {
+      pushDataRow(leucoNote.label || 'Observação Leucograma', leucoNote.value.trim(), '', '—');
+    }
+  }
+
+  // 4. PROTEÍNA PLASMÁTICA
   const proteinas = findEntry([
     'proteinas_plasmaticas',
     'proteina_plasmatica',
     'proteina_plasmaticas',
     'ppt',
   ]);
+  if (proteinas && proteinas.value.trim() !== '') {
+    pushSectionRow('PROTEÍNA PLASMÁTICA');
+    pushDataRow(
+      'Proteína Plasmática',
+      formatValWithUnit(proteinas.value, proteinas.unit || 'g/dL'),
+      '',
+      resolveHemoRefHtml(proteinas.key, proteinas.label || 'Proteína Plasmática')
+    );
+  }
 
   const materialEntry = findEntry(['material', 'amostra']);
   const metodoEntry = findEntry(['metodo', 'metodologia']);
 
   const extraEntries = entries.filter(([k]) => !consumedKeys.has(k));
-  const refText =
-    res.reference_snapshot ||
-    buildReferenceSnapshotFromRefs(res.matched_references) ||
-    res.matched_reference?.reference_text_content ||
-    '';
+
+  const hemoTableHtml =
+    hemoBodyRows.length > 0
+      ? `<div style="border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+          <table class="vetlife-hemograma-table" style="width:100%;border-collapse:collapse;font-size:11.5px;margin:0;table-layout:fixed;">
+            <thead>
+              <tr style="background:#118a8a;text-align:left;color:#ffffff;font-size:10.5px;text-transform:uppercase;">
+                <th style="padding:6px 10px;width:30%;font-weight:700;border:1px solid #118a8a;">Parâmetro / Analito</th>
+                <th style="padding:6px 10px;width:18%;font-weight:700;border:1px solid #118a8a;text-align:right;">Resultado</th>
+                <th style="padding:6px 10px;width:16%;font-weight:700;border:1px solid #118a8a;text-align:right;">Absoluto</th>
+                <th style="padding:6px 10px;width:36%;font-weight:700;border:1px solid #118a8a;">Valores de Referência</th>
+              </tr>
+            </thead>
+            <tbody>${hemoBodyRows.join('')}</tbody>
+          </table>
+        </div>`
+      : '';
 
   const extraTableHtml =
     extraEntries.length > 0
@@ -1377,48 +1696,7 @@ export function renderHemogramaResultHtml(
 
   return `<div style="margin-bottom:14px;padding:10px 14px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
     <div style="font-size:13.5px;font-weight:800;color:#0b2240;letter-spacing:0.4px;margin-bottom:8px;border-bottom:1.5px solid #0b2240;padding-bottom:4px;">${escapeHtmlText(examTitle)}</div>
-    ${
-      eritroRows.length > 0
-        ? `<div style="font-size:12px;font-weight:700;color:#0f172a;margin-top:4px;margin-bottom:3px;">Eritrograma:</div>
-           <table style="${hemoTableStyle}margin:0 0 4px 0;">${hemoColGroup}<tbody>${eritroRows.join('')}</tbody></table>`
-        : ''
-    }
-    ${
-      eritroNote && eritroNote.value.trim()
-        ? `<div style="padding:4px 14px 6px 14px;font-size:12px;font-weight:700;color:#0f172a;">${escapeHtmlText(eritroNote.value)}</div>`
-        : ''
-    }
-    ${
-      plaquetas && plaquetas.value.trim()
-        ? `<table style="${hemoTableStyle}margin:8px 0;">${hemoColGroup}<tbody><tr>
-             <td style="padding:3px 8px 3px 0;width:36%;font-size:12px;font-weight:700;color:#0f172a;">Plaquetas</td>
-             <td style="padding:3px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(plaquetas.value)}</td>
-             <td style="padding:3px 8px;width:16%;color:#334155;font-size:11.5px;text-align:left;">${escapeHtmlText(plaquetas.unit || '/mm³')}</td>
-             <td style="padding:3px 8px;width:30%;font-size:12px;text-align:right;"></td>
-           </tr></tbody></table>`
-        : ''
-    }
-    ${
-      leucoRows.length > 0
-        ? `<div style="font-size:12px;font-weight:700;color:#0f172a;margin-top:6px;margin-bottom:3px;">Leucograma:</div>
-           <table style="${hemoTableStyle}margin:0 0 4px 0;">${hemoColGroup}<tbody>${leucoRows.join('')}</tbody></table>`
-        : ''
-    }
-    ${
-      leucoNote && leucoNote.value.trim()
-        ? `<div style="padding:4px 14px 6px 14px;font-size:12px;font-weight:700;color:#0f172a;">${escapeHtmlText(leucoNote.value)}</div>`
-        : ''
-    }
-    ${
-      proteinas && proteinas.value.trim()
-        ? `<table style="${hemoTableStyle}margin:8px 0 4px 0;">${hemoColGroup}<tbody><tr>
-             <td style="padding:3px 8px 3px 0;width:36%;font-size:12px;font-weight:700;color:#0f172a;">Proteína Plasmática</td>
-             <td style="padding:3px 8px;width:18%;font-weight:700;color:#0f172a;font-size:12px;text-align:right;">${escapeHtmlText(proteinas.value)}</td>
-             <td style="padding:3px 8px;width:16%;color:#334155;font-size:11.5px;text-align:left;">${escapeHtmlText(proteinas.unit || 'g/dL')}</td>
-             <td style="padding:3px 8px;width:30%;font-size:12px;text-align:right;"></td>
-           </tr></tbody></table>`
-        : ''
-    }
+    ${hemoTableHtml}
     ${extraTableHtml}
     ${metadataFooterHtml}
   </div>`;

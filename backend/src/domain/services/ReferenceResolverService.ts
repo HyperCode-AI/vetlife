@@ -177,7 +177,25 @@ export class ReferenceResolverService {
     });
     const nameIncludesHemograma = /hemograma/i.test(String(currentExam?.name || ''));
 
-    if (!isPureHemograma && (hasHemogramaFields || nameIncludesHemograma)) {
+    // Verifica se as referências próprias do painel já cobrem os parâmetros centrais do Hemograma
+    // para evitar duplicação no rodapé ("Hemograma -> Bioquímicos -> Hemograma").
+    const baseSnapshotForHemoCheck =
+      baseResolved.length > 0 ? this.buildReferenceSnapshotText(baseResolved) : '';
+    const coreHemoParams: Array<[string, string]> = [
+      ['eritrocitos', 'Hemácias'],
+      ['hemoglobina', 'Hemoglobina'],
+      ['hematocrito', 'Hematócrito'],
+      ['leucocitos_totais', 'Leucócitos Totais'],
+    ];
+    const coveredCoreHemoCount = baseSnapshotForHemoCheck
+      ? coreHemoParams.filter(
+          ([fName, fLabel]) =>
+            resolveSideBySideReference(fName, fLabel, baseSnapshotForHemoCheck, baseResolved) !== '—'
+        ).length
+      : 0;
+    const baseAlreadyCoversHemograma = coveredCoreHemoCount >= 2;
+
+    if (!isPureHemograma && !baseAlreadyCoversHemograma && (hasHemogramaFields || nameIncludesHemograma)) {
       const hemoExam = allExams.find((e) => {
         const c = String(e.code || '').trim().toUpperCase();
         return c === '057' || c === 'HEMO-01' || e.id === 'exam-hemograma';
@@ -208,6 +226,20 @@ export class ReferenceResolverService {
       return combined;
     }
 
+    // Não herdar referências individuais de outros exames em exames não-analíticos
+    // (microbiologia, cultura, citologia, histopatologia, parasitologia, antibiograma, etc.)
+    const normExamIdentity = `${currentExam?.section || ''} ${currentExam?.name || ''}`
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const isNonAnalyteExam =
+      /\b(cultura|urocultura|coprocultura|hemocultura|antibiograma|citologia|citopatolog\w*|histopatolog\w*|microbiologia|bacteriologia|micologia|fungos?|parasitolog\w*|coproparasitolog\w*|raspado|tricograma|biopsia|necropsia|swab)\b/i.test(
+        normExamIdentity
+      );
+    if (isNonAnalyteExam) {
+      return combined;
+    }
+
     // Verifica se existem campos analíticos do perfil ainda não cobertos pelas refs diretas/herdadas
     // e complementa com referências individuais compatíveis (mesma espécie/sexo/idade) cadastradas
     // em outros exames do catálogo (ex.: ALT/TGP e CREATININA individuais para o perfil [01CAT]).
@@ -231,6 +263,7 @@ export class ReferenceResolverService {
     }
 
     for (const field of inputFields) {
+      if (field.field_type !== 'number') continue;
       const fName = field.field_name || '';
       const fLabel = field.field_label || fName;
       if (isDescriptiveOrObservationField(fName, fLabel)) continue;

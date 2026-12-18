@@ -197,6 +197,19 @@ const PARAMETER_STOP_WORDS = new Set([
   'valor',
   'valores',
   'referencia',
+  'resultado',
+  'analise',
+  'amostra',
+  'padrao',
+  'canino',
+  'felino',
+  'equino',
+  'bovino',
+  'urina',
+  'cultura',
+  'material',
+  'observacao',
+  'observacoes',
 ]);
 
 export const PARAMETER_ALIAS_GROUPS: string[][] = [
@@ -227,7 +240,11 @@ export const PARAMETER_ALIAS_GROUPS: string[][] = [
   ['globulina', 'globulinas', 'glob'],
   ['glicose', 'glicemia', 'glu'],
   ['colesterol', 'colesterol total'],
+  ['colesterol hdl', 'hdl'],
+  ['colesterol ldl', 'ldl'],
+  ['colesterol vldl', 'vldl'],
   ['triglicerides', 'triglicerideos'],
+  ['acido urico', 'urato'],
   ['bilirrubina total', 'bt'],
   ['bilirrubina direta', 'bd'],
   ['bilirrubina indireta', 'bi'],
@@ -317,14 +334,97 @@ function scoreHeaderMatch(
   const normLabel = normalizeParameterKey(fieldLabel);
   const normKey = normalizeParameterKey(fieldName);
 
-  // Evita cruzar Proteína Plasmática com Proteína Total por token genérico "proteina"
-  const fieldWantsPlasmatica =
-    normLabel.includes('plasmatica') || normKey.includes('plasmatica') || containsWholePhrase(normLabel, 'ppt');
-  const headerIsTotalNonPlasmatica =
-    (normHeader.includes('proteina') && (normHeader.includes('total') || normHeader.includes('seric'))) &&
-    !normHeader.includes('plasmatica');
-  if (fieldWantsPlasmatica && headerIsTotalNonPlasmatica) {
-    return 0;
+  const fieldText = `${normLabel} ${normKey}`;
+
+  // Guardas de exclusão mútua entre frações/qualificadores do mesmo analito
+  // (impede cruzamento entre Bilirrubina Direta/Indireta/Total, Cálcio Iônico/Total,
+  // T4 Livre/Total, Colesterol HDL/LDL/VLDL/Total e Proteína Plasmática/Total).
+  const fieldHasBilirrubina =
+    fieldText.includes('bilirrubina') ||
+    containsWholePhrase(fieldText, 'bt') ||
+    containsWholePhrase(fieldText, 'bd') ||
+    containsWholePhrase(fieldText, 'bi');
+  const headerHasBilirrubina =
+    normHeader.includes('bilirrubina') ||
+    containsWholePhrase(normHeader, 'bt') ||
+    containsWholePhrase(normHeader, 'bd') ||
+    containsWholePhrase(normHeader, 'bi');
+  if (fieldHasBilirrubina || headerHasBilirrubina) {
+    const fieldDireta = containsWholePhrase(fieldText, 'direta') || containsWholePhrase(fieldText, 'bd');
+    const fieldIndireta = containsWholePhrase(fieldText, 'indireta') || containsWholePhrase(fieldText, 'bi');
+    const fieldTotal =
+      containsWholePhrase(fieldText, 'total') ||
+      containsWholePhrase(fieldText, 'totais') ||
+      containsWholePhrase(fieldText, 'bt');
+    const headerDireta = containsWholePhrase(normHeader, 'direta') || containsWholePhrase(normHeader, 'bd');
+    const headerIndireta = containsWholePhrase(normHeader, 'indireta') || containsWholePhrase(normHeader, 'bi');
+    const headerTotal =
+      containsWholePhrase(normHeader, 'total') ||
+      containsWholePhrase(normHeader, 'totais') ||
+      containsWholePhrase(normHeader, 'bt');
+    if (fieldDireta !== headerDireta || fieldIndireta !== headerIndireta || fieldTotal !== headerTotal) {
+      return 0;
+    }
+  }
+
+  const fieldHasCalcio = fieldText.includes('calcio') || containsWholePhrase(fieldText, 'ca');
+  const headerHasCalcio = normHeader.includes('calcio') || containsWholePhrase(normHeader, 'ca');
+  if (fieldHasCalcio || headerHasCalcio) {
+    const fieldIonico = fieldText.includes('ionic') || fieldText.includes('ioniz');
+    const headerIonico = normHeader.includes('ionic') || normHeader.includes('ioniz');
+    if (fieldIonico !== headerIonico) {
+      return 0;
+    }
+  }
+
+  const fieldHasT4 = containsWholePhrase(fieldText, 't4') || fieldText.includes('tiroxina');
+  const headerHasT4 = containsWholePhrase(normHeader, 't4') || normHeader.includes('tiroxina');
+  if (fieldHasT4 || headerHasT4) {
+    const fieldLivre = containsWholePhrase(fieldText, 'livre') || containsWholePhrase(fieldText, 'free');
+    const headerLivre = containsWholePhrase(normHeader, 'livre') || containsWholePhrase(normHeader, 'free');
+    if (fieldLivre !== headerLivre) {
+      return 0;
+    }
+  }
+
+  const fieldHasColesterol =
+    fieldText.includes('colesterol') ||
+    containsWholePhrase(fieldText, 'hdl') ||
+    containsWholePhrase(fieldText, 'ldl') ||
+    containsWholePhrase(fieldText, 'vldl');
+  const headerHasColesterol =
+    normHeader.includes('colesterol') ||
+    containsWholePhrase(normHeader, 'hdl') ||
+    containsWholePhrase(normHeader, 'ldl') ||
+    containsWholePhrase(normHeader, 'vldl');
+  if (fieldHasColesterol || headerHasColesterol) {
+    const fieldHdl = containsWholePhrase(fieldText, 'hdl');
+    const headerHdl = containsWholePhrase(normHeader, 'hdl');
+    const fieldLdl = containsWholePhrase(fieldText, 'ldl');
+    const headerLdl = containsWholePhrase(normHeader, 'ldl');
+    const fieldVldl = containsWholePhrase(fieldText, 'vldl');
+    const headerVldl = containsWholePhrase(normHeader, 'vldl');
+    if (fieldHdl !== headerHdl || fieldLdl !== headerLdl || fieldVldl !== headerVldl) {
+      return 0;
+    }
+  }
+
+  const fieldHasProteina =
+    fieldText.includes('proteina') ||
+    containsWholePhrase(fieldText, 'ppt') ||
+    containsWholePhrase(fieldText, 'pt');
+  const headerHasProteina =
+    normHeader.includes('proteina') ||
+    containsWholePhrase(normHeader, 'ppt') ||
+    containsWholePhrase(normHeader, 'pt');
+  if (fieldHasProteina || headerHasProteina) {
+    const fieldPlasmatica =
+      fieldText.includes('plasmatic') || containsWholePhrase(fieldText, 'ppt');
+    const headerPlasmatica =
+      normHeader.includes('plasmatic') || containsWholePhrase(normHeader, 'ppt');
+    if (fieldPlasmatica !== headerPlasmatica) {
+      return 0;
+    }
   }
 
   const fieldWantsRel = /\b(rel|%)\b/.test(fieldName.toLowerCase()) || fieldLabel.includes('%');
@@ -374,9 +474,7 @@ function scoreHeaderMatch(
 
   const significantTokens = Array.from(new Set([...labelTokens, ...keyTokens]));
   if (significantTokens.length > 0 && headerTokens.size > 0) {
-    const overlap = significantTokens.filter(
-      (tok) => headerTokens.has(tok) || Array.from(headerTokens).some((ht) => ht.startsWith(tok) || tok.startsWith(ht))
-    );
+    const overlap = significantTokens.filter((tok) => headerTokens.has(tok));
     if (overlap.length > 0) {
       return 55 + Math.min(15, overlap.length * 5) + unitBonus;
     }
