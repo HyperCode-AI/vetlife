@@ -11,6 +11,7 @@ import {
   Order,
   Patient,
   PriceTable,
+  Quote,
   ReportTemplate,
   Signature,
   User,
@@ -38,6 +39,7 @@ export interface SeedDatabaseState {
   examResults: ExamResult[];
   collectionRequests: CollectionRequest[];
   invoices: Invoice[];
+  quotes: Quote[];
   signatures: Signature[];
 }
 
@@ -861,6 +863,7 @@ export function createInitialSeedState(): SeedDatabaseState {
     })),
     collectionRequests: collectionRequests.map((c) => ({ ...c, id: toUuid(c.id) })),
     invoices: [],
+    quotes: [],
     signatures: [],
   };
 }

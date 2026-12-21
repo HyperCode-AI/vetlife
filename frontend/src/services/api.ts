@@ -10,6 +10,8 @@ import {
   Patient,
   Order,
   Invoice,
+  Quote,
+  QuoteStatus,
   CollectionLabel,
   CollectionRequest,
   OperationalStats,
@@ -122,6 +124,68 @@ function isSpeciesCompatible(refSpecies: string | undefined | null, targetSpecie
   return GENERIC_SPECIES_VALUES.has(rSpec) || rSpec === tSpec;
 }
 
+function deduplicateExamReferences(refs: ExamReference[], patientGender = 'AMBOS'): ExamReference[] {
+  const normPatientGender = normalizeGenderKey(patientGender);
+  const isProfileBlock = (r: ExamReference): boolean => {
+    const param = String(r.parameter_name || '').trim();
+    if (!param) return true;
+    const raw = String(r.reference_text_content || '');
+    if (/[|\n;•]/.test(raw)) return true;
+    return /\b(canin[oa]|felin[oa]|equin[oa]|bovin[oa]|filhote|adulto|senior|s[eê]nior|idoso|perfil|painel|check[\s-]?up|hemograma|eritrograma|leucograma)\b/i.test(
+      param
+    );
+  };
+
+  const pickBetter = (a: ExamReference, b: ExamReference): ExamReference => {
+    const aGender = normalizeGenderKey(a.gender);
+    const bGender = normalizeGenderKey(b.gender);
+    if (normPatientGender !== 'AMBOS') {
+      const aExact = aGender === normPatientGender ? 1 : 0;
+      const bExact = bGender === normPatientGender ? 1 : 0;
+      if (aExact !== bExact) return bExact > aExact ? b : a;
+    }
+    const aMin = Number(a.min_age_days ?? 0);
+    const bMin = Number(b.min_age_days ?? 0);
+    if (aMin !== bMin) return bMin > aMin ? b : a;
+    const aSpan = Number(a.max_age_days ?? 9125) - aMin;
+    const bSpan = Number(b.max_age_days ?? 9125) - bMin;
+    if (aSpan !== bSpan) return bSpan < aSpan ? b : a;
+    return a;
+  };
+
+  const grouped = new Map<string, ExamReference>();
+  const seenContentKeys = new Set<string>();
+
+  for (const r of refs) {
+    const cleanText = String(r.reference_text_content || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    const contentKey = `${r.exam_id}|${cleanText}`;
+    if (cleanText && seenContentKeys.has(contentKey)) {
+      continue;
+    }
+    if (cleanText) {
+      seenContentKeys.add(contentKey);
+    }
+
+    const groupKey = [
+      r.exam_id,
+      normalizeSpeciesKey(r.species),
+      isProfileBlock(r) ? '__profile__' : String(r.parameter_name || '').trim().toLowerCase(),
+    ].join('|');
+
+    const existing = grouped.get(groupKey);
+    if (!existing) {
+      grouped.set(groupKey, r);
+    } else {
+      grouped.set(groupKey, pickBetter(existing, r));
+    }
+  }
+  return Array.from(grouped.values());
+}
+
 export function resolveReferencesForPatient(
   references: ExamReference[],
   examId: string,
@@ -142,10 +206,10 @@ export function resolveReferencesForPatient(
     const ageMatch = ageDays >= r.min_age_days && ageDays <= r.max_age_days;
     return genderMatch && ageMatch;
   });
-  if (exactMatches.length > 0) return exactMatches;
+  if (exactMatches.length > 0) return deduplicateExamReferences(exactMatches, normGender);
 
   // Fallback ONLY within the same compatible species (NEVER cross-species, e.g. Canino != Felino)
-  return examRefs;
+  return deduplicateExamReferences(examRefs, normGender);
 }
 
 export function buildReferenceSnapshotFromRefs(refs?: ExamReference[] | null): string {
@@ -407,28 +471,28 @@ const DESCRIPTIVE_FIELD_PATTERNS: RegExp[] = [
 const REFERENCE_ALIAS_GROUPS: string[][] = [
   ['hemacias', 'hemacia', 'eritrocitos', 'eritrocito', 'rbc', 'globulos vermelhos'],
   ['hemoglobina', 'hb', 'hgb'],
-  ['hematocrito', 'ht', 'vg', 'volume globular', 'hematocrito vg'],
+  ['hematocrito', 'ht', 'hct', 'vg', 'volume globular', 'hematocrito vg'],
   ['vcm', 'volume corpuscular medio'],
   ['hcm', 'hemoglobina corpuscular media'],
   ['chcm', 'concentracao de hemoglobina corpuscular media'],
-  ['rdw'],
-  ['plaquetas', 'plaqueta', 'contagem de plaquetas', 'contagem plaquetas', 'plt'],
+  ['rdw', 'amplitude de distribuicao eritrocitaria'],
+  ['plaquetas', 'plaqueta', 'plaq', 'contagem de plaquetas', 'contagem plaquetas', 'plaquetometria', 'trombocitos', 'trombocito', 'plt'],
   ['leucocitos totais', 'leucocitos', 'leucocito', 'leucocitos total', 'wbc', 'globulos brancos'],
-  ['bastonetes', 'bastonete', 'neutrofilos bastonetes'],
-  ['segmentados', 'segmentado', 'neutrofilos segmentados'],
+  ['bastonetes', 'bastonete', 'neutrofilos bastonetes', 'neutrofilos em bastao'],
+  ['segmentados', 'segmentado', 'neutrofilos segmentados', 'neutrofilos'],
   ['linfocitos', 'linfocito'],
   ['monocitos', 'monocito'],
   ['eosinofilos', 'eosinofilo'],
   ['basofilos', 'basofilo'],
-  ['proteina plasmatica', 'proteinas plasmaticas', 'proteina plasmaticas', 'ppt', 'pt plasmatica'],
+  ['proteina plasmatica', 'proteinas plasmaticas', 'proteina plasmaticas', 'proteinas plasmaticas totais', 'ppt', 'pt plasmatica'],
   ['alt', 'tgp', 'alt/tgp', 'alt tgp', 'alanina aminotransferase'],
   ['ast', 'tgo', 'ast/tgo', 'ast tgo', 'aspartato aminotransferase'],
-  ['creatinina', 'creatinina serica', 'crea'],
+  ['creatinina', 'creatinina serica', 'crea', 'creat'],
   ['ureia', 'ureia serica', 'bun'],
   ['fosfatase alcalina', 'fa', 'fal', 'alp'],
   ['ggt', 'gama gt', 'gama glutamil transferase'],
   ['albumina', 'alb'],
-  ['globulina', 'globulinas'],
+  ['globulina', 'globulinas', 'glob'],
   ['proteinas totais', 'proteina total', 'proteinas total', 'pt'],
   ['bilirrubina total', 'bt'],
   ['bilirrubina direta', 'bd'],
@@ -445,7 +509,6 @@ const SECTION_HEADER_PREFIXES = new Set([
   'hemograma',
   'eritrograma',
   'leucograma',
-  'plaquetas',
   'bioquimico',
   'bioquimicos',
   'bioquimica',
@@ -689,6 +752,13 @@ function textMentionsKnownOtherParameter(textRaw: string, matchTerms: string[]):
   return false;
 }
 
+const TRAILING_SECTION_HEADER_RX =
+  /\s+(?:BIOQU[IÍ]MIC[OA]S?|ERITROGRAMA|LEUCOGRAMA|HEMOGRAMA|PLAQUETAS|PROTE[IÍ]NA\s+PLASM[AÁ]TICA|PERFIL\s+BIOQU[IÍ]MICO|PERFIL\s+RENAL|PERFIL\s+HEP[AÁ]TICO|URIN[AÁ]LISE)\s*:?\s*$/i;
+
+function stripTrailingSectionHeader(val: string): string {
+  return String(val || '').replace(TRAILING_SECTION_HEADER_RX, '').trim();
+}
+
 function splitReferenceIntoSegments(raw: string): string[] {
   const isEmpty = (val: string) => {
     const t = val.trim();
@@ -696,6 +766,10 @@ function splitReferenceIntoSegments(raw: string): string[] {
   };
 
   const primaryPieces = raw
+    .replace(
+      /(?<=\S)\s+((?:BIOQU[IÍ]MIC[OA]S?|ERITROGRAMA|LEUCOGRAMA|HEMOGRAMA|PROTE[IÍ]NA\s+PLASM[AÁ]TICA|PERFIL\s+BIOQU[IÍ]MICO|PERFIL\s+RENAL|PERFIL\s+HEP[AÁ]TICO|URIN[AÁ]LISE)\s*:)/gi,
+      '\n$1'
+    )
     .split(/\||;|\n|•/)
     .map((s) => s.trim())
     .filter((s) => !isEmpty(s));
@@ -742,7 +816,28 @@ function splitReferenceIntoSegments(raw: string): string[] {
     }
   }
 
-  return segments;
+  const merged: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const cur = segments[i];
+    const next = segments[i + 1];
+    const isStandaloneLabel =
+      !/\d/.test(cur) &&
+      cur.length <= 48 &&
+      (!cur.includes(':') || /:\s*$/.test(cur));
+    const nextLooksLikeRange =
+      typeof next === 'string' &&
+      !next.includes(':') &&
+      /^(?:[<>≤≥]\s*)?\d|^(?:ate|até|menor|maior|ausente|negativo)\b/i.test(next);
+
+    if (isStandaloneLabel && nextLooksLikeRange) {
+      merged.push(`${cur.replace(/:\s*$/, '').trim()}: ${next.trim()}`);
+      i += 1;
+      continue;
+    }
+    merged.push(cur);
+  }
+
+  return merged;
 }
 
 export function resolveSideBySideReference(
@@ -897,12 +992,13 @@ export function resolveSideBySideReference(
     }
 
     if (headerMatchesParameter(segHeader, matchTerms)) {
-      if (isEmptyValue(extracted)) continue;
+      const cleanedExtracted = stripTrailingSectionHeader(extracted);
+      if (isEmptyValue(cleanedExtracted)) continue;
       let score = 1;
       const lowerSeg = seg.toLowerCase();
       if (wantsAbs && (/\/mm|\/µl|\/ul|abs/i.test(lowerSeg))) score += 2;
       if (wantsPct && /%|rel|pct/i.test(lowerSeg)) score += 2;
-      matchedValues.push({ value: extracted, score });
+      matchedValues.push({ value: cleanedExtracted, score });
     }
   }
 
@@ -947,6 +1043,37 @@ export function enrichReferenceSnapshotWithIndividualExams(
       .filter(Boolean)
   );
 
+  // 0. Variant code fallback (e.g. 000VP -> 000, 057VP -> 057) when variant exam has no direct refs yet
+  if (!effective && currentExamId) {
+    const currentExamObj = allExams.find((ex) => ex.id === currentExamId);
+    const rawCode = String(currentExamObj?.code || '').trim().toUpperCase();
+    const variantMatch = rawCode.match(/^(\d{1,3})[A-Z]{1,6}$/);
+    if (variantMatch) {
+      const baseCode = variantMatch[1].padStart(3, '0');
+      const baseExam = allExams.find(
+        (ex) => ex.id !== currentExamId && String(ex.code || '').trim().toUpperCase() === baseCode
+      );
+      if (baseExam) {
+        const baseRefs = resolveReferencesForPatient(
+          allReferences,
+          baseExam.id,
+          species,
+          gender,
+          ageDays
+        );
+        const baseText = buildReferenceSnapshotFromRefs(baseRefs);
+        if (baseText) {
+          effective = baseText;
+          effective
+            .split(/\r?\n/)
+            .map((l) => normalizeLineForDedup(l))
+            .filter(Boolean)
+            .forEach((k) => seenLines.add(k));
+        }
+      }
+    }
+  }
+
   // 1. Automatic inheritance of [057] Hemograma Completo references for composite panels containing Hemograma
   const normCurrentName = String(currentExamName || '')
     .normalize('NFD')
@@ -972,32 +1099,32 @@ export function enrichReferenceSnapshotWithIndividualExams(
         ).length
       : 0;
 
-    if (coveredHemoCount < 3) {
-      const hemoCatalogExam =
-        allExams.find(
-          (ex) =>
-            ex.id !== currentExamId &&
-            ['057', '200', 'HEMO-01'].includes(String(ex.code || '').trim().toUpperCase())
-        ) ||
-        allExams.find((ex) => {
-          if (ex.id === currentExamId) return false;
-          const n = String(ex.name || '')
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '')
-            .toLowerCase();
-          return n.includes('hemograma') && !MIXED_PANEL_NAME_RX.test(n);
-        });
+    const hemoCatalogExam =
+      allExams.find(
+        (ex) =>
+          ex.id !== currentExamId &&
+          ['057', '200', 'HEMO-01'].includes(String(ex.code || '').trim().toUpperCase())
+      ) ||
+      allExams.find((ex) => {
+        if (ex.id === currentExamId) return false;
+        const n = String(ex.name || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase();
+        return n.includes('hemograma') && !MIXED_PANEL_NAME_RX.test(n);
+      });
 
-      if (hemoCatalogExam) {
-        const hemoRefs = resolveReferencesForPatient(
-          allReferences,
-          hemoCatalogExam.id,
-          species,
-          gender,
-          ageDays
-        );
-        const hemoText = buildReferenceSnapshotFromRefs(hemoRefs);
-        if (hemoText) {
+    if (hemoCatalogExam) {
+      const hemoRefs = resolveReferencesForPatient(
+        allReferences,
+        hemoCatalogExam.id,
+        species,
+        gender,
+        ageDays
+      );
+      const hemoText = buildReferenceSnapshotFromRefs(hemoRefs);
+      if (hemoText) {
+        if (coveredHemoCount < 3) {
           const hemoLines = hemoText
             .split(/\r?\n/)
             .map((l) => l.trim())
@@ -1008,6 +1135,37 @@ export function enrichReferenceSnapshotWithIndividualExams(
           if (hemoLines.length > 0) {
             hemoLines.forEach((l) => seenLines.add(normalizeLineForDedup(l)));
             effective = effective ? `${effective}\n${hemoLines.join('\n')}` : hemoLines.join('\n');
+          }
+        } else {
+          // Panel already covers core Hemograma, but may be missing specific items like Plaquetas
+          const hemoFieldChecks = (inputFields || []).filter((f) => {
+            const nk = normalizeFieldKey(f.field_name);
+            return (
+              HEMOGRAMA_CORE_KEYS.has(nk) ||
+              nk === 'plaquetas' ||
+              nk === 'plaqueta' ||
+              nk === 'proteinas_plasmaticas' ||
+              nk === 'proteina_plasmatica'
+            );
+          });
+          const missingHemoLines: string[] = [];
+          for (const fld of hemoFieldChecks) {
+            const label = fld.field_label || fld.field_name;
+            if (resolveSideBySideReference(fld.field_name, label, effective) !== '—') continue;
+            const fromHemo = resolveSideBySideReference(fld.field_name, label, hemoText, hemoRefs);
+            if (fromHemo && fromHemo !== '—') {
+              const line = `${label}: ${fromHemo}`;
+              const dedupKey = normalizeLineForDedup(line);
+              if (dedupKey && !seenLines.has(dedupKey)) {
+                seenLines.add(dedupKey);
+                missingHemoLines.push(line);
+              }
+            }
+          }
+          if (missingHemoLines.length > 0) {
+            effective = effective
+              ? `${effective}\n${missingHemoLines.join('\n')}`
+              : missingHemoLines.join('\n');
           }
         }
       }
@@ -1313,12 +1471,19 @@ export function isHemogramaExam(
   entries?: Array<[string, any]>
 ): boolean {
   const normCode = String(code || '').trim().toUpperCase();
+  const baseCode = normCode.replace(/[A-Z]+$/, '');
   const normName = String(name || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
 
-  if (normCode === '057' || normCode === '200' || normCode === 'HEMO-01') {
+  if (
+    normCode === '057' ||
+    normCode === '200' ||
+    normCode === 'HEMO-01' ||
+    baseCode === '057' ||
+    baseCode === '200'
+  ) {
     return true;
   }
 
@@ -1456,13 +1621,16 @@ export function renderHemogramaResultHtml(
     label: string,
     valueText: string,
     absoluteText: string,
-    referenceHtml: string
+    referenceHtml: string,
+    isObservation = false
   ) => {
     const rowBg = zebraIdx++ % 2 === 1 ? '#f8fbfb' : '#ffffff';
     const formattedVal = escapeHtmlText(valueText).replace(/\r?\n/g, '<br/>');
+    const valAlign = isObservation ? 'left' : 'right';
+    const valWeight = isObservation ? '500' : '700';
     hemoBodyRows.push(`<tr style="background:${rowBg};">
       <td style="padding:5px 10px;font-weight:600;color:#0f172a;border:1px solid #cbd5e1;vertical-align:top;">${escapeHtmlText(label)}</td>
-      <td style="padding:5px 10px;font-weight:700;color:#0b2240;text-align:right;border:1px solid #cbd5e1;vertical-align:top;">${formattedVal}</td>
+      <td style="padding:5px 10px;font-weight:${valWeight};color:#0b2240;text-align:${valAlign};line-height:1.45;border:1px solid #cbd5e1;vertical-align:top;">${formattedVal}</td>
       <td style="padding:5px 10px;font-weight:600;color:#0b2240;text-align:right;border:1px solid #cbd5e1;vertical-align:top;">${escapeHtmlText(absoluteText)}</td>
       <td style="padding:5px 10px;color:#334155;font-size:11px;line-height:1.45;border:1px solid #cbd5e1;vertical-align:top;">${referenceHtml}</td>
     </tr>`);
@@ -1508,20 +1676,42 @@ export function renderHemogramaResultHtml(
       );
     }
     if (eritroNote && eritroNote.value.trim() !== '') {
-      pushDataRow(eritroNote.label || 'Observação Eritrograma', eritroNote.value.trim(), '', '—');
+      pushDataRow(eritroNote.label || 'Observação Eritrograma', eritroNote.value.trim(), '', '—', true);
     }
   }
 
   // 2. PLAQUETAS
-  const plaquetas = findEntry(['plaquetas', 'contagem_plaquetas', 'contagem_de_plaquetas']);
-  if (plaquetas && plaquetas.value.trim() !== '') {
+  const plaquetas = findEntry(['plaquetas', 'plaqueta', 'contagem_plaquetas', 'contagem_de_plaquetas']);
+  const plaquetasNote = findEntry([
+    'observacao_plaquetas',
+    'observacoes_plaquetas',
+    'obs_plaquetas',
+    'nota_plaquetas',
+    'plaquetas_obs',
+    'observacoes_plaquetarias',
+  ]);
+  if (
+    (plaquetas && plaquetas.value.trim() !== '') ||
+    (plaquetasNote && plaquetasNote.value.trim() !== '')
+  ) {
     pushSectionRow('PLAQUETAS');
-    pushDataRow(
-      'Plaquetas',
-      formatValWithUnit(plaquetas.value, plaquetas.unit || '/mm³'),
-      '',
-      resolveHemoRefHtml(plaquetas.key, plaquetas.label || 'Plaquetas')
-    );
+    if (plaquetas && plaquetas.value.trim() !== '') {
+      pushDataRow(
+        'Plaquetas',
+        formatValWithUnit(plaquetas.value, plaquetas.unit || '/mm³'),
+        '',
+        resolveHemoRefHtml(plaquetas.key, plaquetas.label || 'Plaquetas')
+      );
+    }
+    if (plaquetasNote && plaquetasNote.value.trim() !== '') {
+      pushDataRow(
+        plaquetasNote.label || 'Observação Plaquetas',
+        plaquetasNote.value.trim(),
+        '',
+        '—',
+        true
+      );
+    }
   }
 
   // 3. LEUCOGRAMA
@@ -1610,7 +1800,7 @@ export function renderHemogramaResultHtml(
     }
 
     if (leucoNote && leucoNote.value.trim() !== '') {
-      pushDataRow(leucoNote.label || 'Observação Leucograma', leucoNote.value.trim(), '', '—');
+      pushDataRow(leucoNote.label || 'Observação Leucograma', leucoNote.value.trim(), '', '—', true);
     }
   }
 
@@ -3037,6 +3227,9 @@ export const api = {
     boleto_filename?: string;
     boleto_pdf_base64?: string;
     notes?: string;
+    discount_percent?: number;
+    discount_reason?: string;
+    mark_as_courtesy_paid?: boolean;
   }): Promise<Invoice> {
     return request<Invoice>('/invoices', {
       method: 'POST',
@@ -3074,6 +3267,63 @@ export const api = {
     return request<PublishBillingReportPdfResponse>('/billing/report/publish-pdf', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
+    });
+  },
+
+  // ==========================================
+  // 8.2 ORÇAMENTOS (ADMIN ONLY)
+  // ==========================================
+  async getQuotes(): Promise<Quote[]> {
+    const remote = await request<Quote[]>('/quotes');
+    return Array.isArray(remote) ? remote : [];
+  },
+
+  async createQuote(payload: {
+    vet_id?: string | null;
+    price_table_id?: string | null;
+    client_name?: string;
+    clinic_name?: string;
+    phone?: string;
+    email?: string;
+    patient_name?: string;
+    species?: string;
+    valid_until?: string;
+    validity_days?: number;
+    notes?: string;
+    status?: QuoteStatus;
+    items: Array<{ exam_id: string; quantity?: number }>;
+  }): Promise<Quote> {
+    return request<Quote>('/quotes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateQuote(
+    quoteId: string,
+    payload: Partial<{
+      status: QuoteStatus;
+      notes: string;
+      valid_until: string;
+      converted_order_id: string | null;
+    }>
+  ): Promise<Quote> {
+    return request<Quote>(`/quotes/${quoteId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteQuote(quoteId: string): Promise<void> {
+    await request(`/quotes/${quoteId}`, { method: 'DELETE' });
+  },
+
+  async generateQuotePdf(
+    quoteId: string
+  ): Promise<{ pdf_url: string; quote?: Quote }> {
+    return request<{ pdf_url: string; quote?: Quote }>(`/quotes/${quoteId}/pdf`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
 
@@ -3228,14 +3478,23 @@ export const api = {
     const remote = await request<any>('/dashboard/financial');
     const ind = remote?.indicators || {};
     const bs = remote?.balance_sheet || {};
-    const gross = Number(ind.gross_revenue ?? bs.total_credits ?? 0);
+    const gross = Number(ind.gross_revenue ?? remote?.gross_revenue ?? bs.total_credits ?? 0);
+    const totalDiscounts = Number(
+      ind.total_discounts ?? remote?.total_discounts ?? bs.total_discounts ?? 0
+    );
+    const netRevenue = Number(
+      ind.net_revenue ?? remote?.net_revenue ?? Math.max(0, Number((gross - totalDiscounts).toFixed(2)))
+    );
     const costs = Number(bs.total_debits ?? 0);
-    const net = Number(bs.net_balance ?? gross - costs);
+    const net = Number(bs.net_balance ?? netRevenue - costs);
     const margin = Number(bs.operating_margin_percent ?? 0);
 
     return {
-      total_revenue: gross,
-      monthly_revenue: gross,
+      total_revenue: netRevenue,
+      monthly_revenue: netRevenue,
+      gross_revenue: gross,
+      total_discounts: totalDiscounts,
+      net_revenue: netRevenue,
       average_ticket: Number(ind.average_ticket ?? 0),
       operational_costs: costs,
       net_margin: net,

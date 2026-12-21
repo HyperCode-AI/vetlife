@@ -9,6 +9,8 @@ import {
   Order,
   Patient,
   PriceTable,
+  Quote,
+  QuoteItem,
   ReportTemplate,
   Signature,
   User,
@@ -165,9 +167,13 @@ export interface IInvoiceRepository {
     period_start?: string | null;
     period_end?: string | null;
     due_date?: string | null;
+    discount_percent?: number;
+    discount_reason?: string;
+    mark_as_courtesy_paid?: boolean;
     boleto_filename?: string;
     boleto_pdf_url?: string | null;
     notes?: string;
+    created_by?: string | null;
   }): Promise<Invoice>;
   updateInvoiceBoleto(
     invoiceId: string,
@@ -176,6 +182,21 @@ export interface IInvoiceRepository {
   ): Promise<Invoice>;
   markInvoiceAsPaid(invoiceId: string, paidAt?: string): Promise<Invoice>;
   cancelInvoice(invoiceId: string): Promise<Invoice>;
+}
+
+export interface IQuoteRepository {
+  listQuotes(filters?: { status?: string; vet_id?: string; search?: string }): Promise<Quote[]>;
+  findQuoteById(id: string): Promise<Quote | null>;
+  getNextQuoteNumber(): Promise<string>;
+  createQuote(
+    quoteData: Omit<Quote, 'id' | 'created_at' | 'updated_at' | 'items' | 'vet' | 'price_table_name'>,
+    itemsData: Array<Omit<QuoteItem, 'id' | 'quote_id' | 'created_at'>>
+  ): Promise<Quote>;
+  updateQuote(
+    id: string,
+    data: Partial<Pick<Quote, 'status' | 'notes' | 'valid_until' | 'converted_order_id' | 'pdf_url'>>
+  ): Promise<Quote>;
+  deleteQuote(id: string): Promise<void>;
 }
 
 export interface ISignatureRepository {
@@ -200,6 +221,7 @@ export interface IVetLifeRepository
     IOrderRepository,
     ICollectionRequestRepository,
     IInvoiceRepository,
+    IQuoteRepository,
     ISignatureRepository {
   getStorageMode(): 'supabase' | 'in-memory-seeded';
 }

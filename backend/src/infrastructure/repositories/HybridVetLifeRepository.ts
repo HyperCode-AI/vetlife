@@ -11,13 +11,15 @@ import {
   Order,
   Patient,
   PriceTable,
+  Quote,
+  QuoteItem,
   ReportTemplate,
   Signature,
   User,
   Vet,
   parseTubeTypeToLabelTemplates,
 } from '../../domain/entities';
-import { ConflictError, NotFoundError } from '../../domain/errors/AppError';
+import { ConflictError, NotFoundError, ValidationError } from '../../domain/errors/AppError';
 import { IVetLifeRepository } from '../../domain/repositories/IVetLifeRepository';
 import { ReferenceResolverService } from '../../domain/services/ReferenceResolverService';
 import {
@@ -2663,6 +2665,47 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   // ===========================================================================
   // INVOICES / FATURAMENTO (LOTES DE ATENDIMENTOS POR VETERINÁRIO)
   // ===========================================================================
+  private round2(value: number): number {
+    return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+  }
+
+  private isValidUuid(value?: string | null): boolean {
+    if (!value) return false;
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value).trim());
+  }
+
+  private normalizeInvoiceRow(
+    inv: Invoice,
+    linkedOrders: Order[],
+    vetMap: Map<string, Vet>
+  ): Invoice {
+    const totalAmount = this.round2(Number(inv.total_amount || 0));
+    const discountPercent = this.round2(Number(inv.discount_percent || 0));
+    const discountAmount = this.round2(Number(inv.discount_amount || 0));
+    const rawSubtotal =
+      inv.subtotal_amount !== undefined && inv.subtotal_amount !== null
+        ? Number(inv.subtotal_amount)
+        : totalAmount;
+    const subtotalAmount =
+      rawSubtotal === 0 && totalAmount > 0 && discountPercent === 0
+        ? totalAmount
+        : this.round2(rawSubtotal);
+
+    return {
+      ...inv,
+      subtotal_amount: subtotalAmount,
+      discount_percent: discountPercent,
+      discount_amount: discountAmount,
+      discount_reason: String(inv.discount_reason || ''),
+      total_amount: totalAmount,
+      created_by: inv.created_by ?? null,
+      vet: vetMap.get(inv.vet_id),
+      orders: linkedOrders,
+      order_ids: linkedOrders.map((o) => o.id),
+      orders_count: linkedOrders.length,
+    };
+  }
+
   public async listInvoices(filters?: { vet_id?: string; status?: string }): Promise<Invoice[]> {
     const sb = getSupabaseClient();
     const allOrders = await this.listOrders(filters?.vet_id ? { vet_id: filters.vet_id } : undefined);
@@ -2678,14 +2721,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
 
       return ((data || []) as Invoice[]).map((inv) => {
         const linkedOrders = allOrders.filter((o) => o.invoice_id === inv.id);
-        return {
-          ...inv,
-          total_amount: Number(inv.total_amount || 0),
-          vet: vetMap.get(inv.vet_id),
-          orders: linkedOrders,
-          order_ids: linkedOrders.map((o) => o.id),
-          orders_count: linkedOrders.length,
-        };
+        return this.normalizeInvoiceRow(inv, linkedOrders, vetMap);
       });
     }
 
@@ -2697,14 +2733,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
       .map((inv) => {
         const linkedOrders = allOrders.filter((o) => o.invoice_id === inv.id);
-        return {
-          ...inv,
-          total_amount: Number(inv.total_amount || 0),
-          vet: vetMap.get(inv.vet_id),
-          orders: linkedOrders,
-          order_ids: linkedOrders.map((o) => o.id),
-          orders_count: linkedOrders.length,
-        };
+        return this.normalizeInvoiceRow(inv, linkedOrders, vetMap);
       });
   }
 
@@ -2720,14 +2749,25 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     period_start?: string | null;
     period_end?: string | null;
     due_date?: string | null;
+    discount_percent?: number;
+    discount_reason?: string;
+    mark_as_courtesy_paid?: boolean;
     boleto_filename?: string;
     boleto_pdf_url?: string | null;
     notes?: string;
+    created_by?: string | null;
   }): Promise<Invoice> {
     const uniqueOrderIds = Array.from(new Set(data.order_ids || [])).filter(Boolean);
     if (uniqueOrderIds.length === 0) {
-      throw new Error('Selecione ao menos um atendimento para gerar a fatura.');
+      throw new ValidationError('Selecione ao menos um atendimento para gerar a fatura.');
     }
+
+    const rawDiscount = data.discount_percent ?? 0;
+    if (typeof rawDiscount !== 'number' || !Number.isFinite(rawDiscount) || rawDiscount < 0 || rawDiscount > 100) {
+      throw new ValidationError('Percentual de desconto inválido. Informe um valor entre 0 e 100%.');
+    }
+    const discountPercent = this.round2(rawDiscount);
+    const discountReason = String(data.discount_reason || '').trim();
 
     const vetOrders = await this.listOrders({ vet_id: data.vet_id });
     const targetOrders = vetOrders.filter((o) => uniqueOrderIds.includes(o.id));
@@ -2744,11 +2784,21 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       );
     }
 
-    const totalAmount = targetOrders.reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0);
+    const subtotalAmount = this.round2(
+      targetOrders.reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0)
+    );
+    const discountAmount = this.round2(subtotalAmount * (discountPercent / 100));
+    const totalAmount = this.round2(subtotalAmount - discountAmount);
+
+    const isCourtesyPaid = discountPercent === 100 && data.mark_as_courtesy_paid === true;
     const now = new Date();
+    const nowIso = now.toISOString();
     const year = now.getFullYear();
     const seq = String(Math.floor(1000 + Math.random() * 9000));
     const invoiceNumber = `FAT-${year}-${seq}`;
+    const invoiceStatus: Invoice['status'] = isCourtesyPaid ? 'pago' : 'aguardando_pagamento';
+    const orderPaymentStatus = isCourtesyPaid ? 'pago' : 'aguardando_pagamento';
+    const resolvedCreatedBy = this.isValidUuid(data.created_by) ? String(data.created_by) : null;
 
     const invoiceRow: Invoice = {
       id: randomUUID(),
@@ -2758,13 +2808,18 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       period_start: data.period_start || null,
       period_end: data.period_end || null,
       due_date: data.due_date || null,
-      total_amount: Number(totalAmount.toFixed(2)),
-      status: 'aguardando_pagamento',
+      subtotal_amount: subtotalAmount,
+      discount_percent: discountPercent,
+      discount_amount: discountAmount,
+      discount_reason: discountReason,
+      total_amount: totalAmount,
+      status: invoiceStatus,
       boleto_filename: data.boleto_filename || '',
       boleto_pdf_url: data.boleto_pdf_url || null,
       notes: data.notes || '',
-      paid_at: null,
-      created_at: now.toISOString(),
+      paid_at: isCourtesyPaid ? nowIso : null,
+      created_by: resolvedCreatedBy,
+      created_at: nowIso,
     };
 
     const sb = getSupabaseClient();
@@ -2777,19 +2832,24 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         period_start: invoiceRow.period_start,
         period_end: invoiceRow.period_end,
         due_date: invoiceRow.due_date,
+        subtotal_amount: invoiceRow.subtotal_amount,
+        discount_percent: invoiceRow.discount_percent,
+        discount_amount: invoiceRow.discount_amount,
+        discount_reason: invoiceRow.discount_reason,
         total_amount: invoiceRow.total_amount,
         status: invoiceRow.status,
         boleto_filename: invoiceRow.boleto_filename,
         boleto_pdf_url: invoiceRow.boleto_pdf_url,
         notes: invoiceRow.notes,
-        paid_at: null,
+        paid_at: invoiceRow.paid_at,
+        created_by: invoiceRow.created_by,
         created_at: invoiceRow.created_at,
       });
       if (invErr) throw new Error(invErr.message);
 
       const { error: ordErr } = await sb
         .from('orders')
-        .update({ invoice_id: invoiceRow.id, payment_status: 'aguardando_pagamento' })
+        .update({ invoice_id: invoiceRow.id, payment_status: orderPaymentStatus })
         .in('id', targetOrders.map((o) => o.id));
       if (ordErr) throw new Error(ordErr.message);
     } else {
@@ -2797,7 +2857,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       const idSet = new Set(targetOrders.map((o) => o.id));
       this.state.orders = this.state.orders.map((o) =>
         idSet.has(o.id)
-          ? { ...o, invoice_id: invoiceRow.id, payment_status: 'aguardando_pagamento' }
+          ? { ...o, invoice_id: invoiceRow.id, payment_status: orderPaymentStatus }
           : o
       );
     }
@@ -3066,6 +3126,307 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       throw new NotFoundError(`Assinatura '${id}' não encontrada.`);
     }
     this.state.signatures.splice(idx, 1);
+  }
+
+  // ===========================================================================
+  // QUOTES / ORÇAMENTOS (Exclusivo Admin)
+  // ===========================================================================
+  private normalizeQuoteRow(
+    q: any,
+    items: QuoteItem[],
+    vetMap: Map<string, Vet>,
+    priceTableMap: Map<string, PriceTable>
+  ): Quote {
+    const pt = q.price_table_id ? priceTableMap.get(q.price_table_id) : undefined;
+    return {
+      id: String(q.id),
+      quote_number: String(q.quote_number || ''),
+      vet_id: q.vet_id ?? null,
+      price_table_id: q.price_table_id ?? null,
+      price_table_name: pt?.name || q.price_table_name || undefined,
+      client_name: String(q.client_name || ''),
+      clinic_name: String(q.clinic_name || ''),
+      phone: String(q.phone || ''),
+      email: String(q.email || ''),
+      patient_name: String(q.patient_name || ''),
+      species: String(q.species || ''),
+      total_amount: this.round2(Number(q.total_amount || 0)),
+      valid_until: q.valid_until ? String(q.valid_until).slice(0, 10) : null,
+      status: (q.status || 'rascunho') as Quote['status'],
+      notes: String(q.notes || ''),
+      pdf_url: q.pdf_url ?? null,
+      converted_order_id: q.converted_order_id ?? null,
+      created_by: q.created_by ?? null,
+      created_at: String(q.created_at || new Date().toISOString()),
+      updated_at: String(q.updated_at || q.created_at || new Date().toISOString()),
+      vet: q.vet_id ? vetMap.get(q.vet_id) : undefined,
+      items: items.map((it) => ({
+        ...it,
+        delivery_days: Number(it.delivery_days ?? 1),
+        quantity: Number(it.quantity ?? 1),
+        unit_price: this.round2(Number(it.unit_price || 0)),
+        subtotal: this.round2(Number(it.subtotal || 0)),
+      })),
+    };
+  }
+
+  public async listQuotes(filters?: {
+    status?: string;
+    vet_id?: string;
+    search?: string;
+  }): Promise<Quote[]> {
+    const sb = getSupabaseClient();
+    const [allVets, allPriceTables] = await Promise.all([
+      this.listVets(),
+      this.listPriceTables(),
+    ]);
+    const vetMap = new Map(allVets.map((v) => [v.id, v]));
+    const ptMap = new Map(allPriceTables.map((pt) => [pt.id, pt]));
+
+    let result: Quote[] = [];
+
+    if (sb) {
+      let query = sb.from('quotes').select('*').order('created_at', { ascending: false });
+      if (filters?.status && filters.status !== 'todos') {
+        query = query.eq('status', filters.status);
+      }
+      if (filters?.vet_id) {
+        query = query.eq('vet_id', filters.vet_id);
+      }
+      const { data: quoteRows, error } = await query;
+      if (error) throw new Error(error.message);
+
+      const rows = quoteRows || [];
+      if (rows.length === 0) return [];
+
+      const quoteIds = rows.map((r: any) => r.id);
+      const { data: itemRows, error: itemsErr } = await sb
+        .from('quote_items')
+        .select('*')
+        .in('quote_id', quoteIds)
+        .order('created_at', { ascending: true });
+      if (itemsErr) throw new Error(itemsErr.message);
+
+      const itemsByQuote = new Map<string, QuoteItem[]>();
+      for (const item of (itemRows || []) as QuoteItem[]) {
+        const list = itemsByQuote.get(item.quote_id) || [];
+        list.push(item);
+        itemsByQuote.set(item.quote_id, list);
+      }
+
+      result = rows.map((q: any) =>
+        this.normalizeQuoteRow(q, itemsByQuote.get(q.id) || [], vetMap, ptMap)
+      );
+    } else {
+      let list = [...(this.state.quotes || [])];
+      if (filters?.status && filters.status !== 'todos') {
+        list = list.filter((q) => q.status === filters.status);
+      }
+      if (filters?.vet_id) {
+        list = list.filter((q) => q.vet_id === filters.vet_id);
+      }
+      result = list
+        .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
+        .map((q) => this.normalizeQuoteRow(q, q.items || [], vetMap, ptMap));
+    }
+
+    if (filters?.search && filters.search.trim()) {
+      const term = filters.search.trim().toLowerCase();
+      result = result.filter(
+        (q) =>
+          q.quote_number.toLowerCase().includes(term) ||
+          q.client_name.toLowerCase().includes(term) ||
+          q.clinic_name.toLowerCase().includes(term) ||
+          q.patient_name.toLowerCase().includes(term) ||
+          (q.vet?.name || '').toLowerCase().includes(term)
+      );
+    }
+
+    return result;
+  }
+
+  public async findQuoteById(id: string): Promise<Quote | null> {
+    const sb = getSupabaseClient();
+    const [allVets, allPriceTables] = await Promise.all([
+      this.listVets(),
+      this.listPriceTables(),
+    ]);
+    const vetMap = new Map(allVets.map((v) => [v.id, v]));
+    const ptMap = new Map(allPriceTables.map((pt) => [pt.id, pt]));
+
+    if (sb) {
+      const { data: q, error } = await sb.from('quotes').select('*').eq('id', id).maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!q) return null;
+
+      const { data: itemRows, error: itemsErr } = await sb
+        .from('quote_items')
+        .select('*')
+        .eq('quote_id', id)
+        .order('created_at', { ascending: true });
+      if (itemsErr) throw new Error(itemsErr.message);
+
+      return this.normalizeQuoteRow(q, (itemRows || []) as QuoteItem[], vetMap, ptMap);
+    }
+
+    const found = (this.state.quotes || []).find((q) => q.id === id);
+    if (!found) return null;
+    return this.normalizeQuoteRow(found, found.items || [], vetMap, ptMap);
+  }
+
+  public async getNextQuoteNumber(): Promise<string> {
+    const year = new Date().getFullYear();
+    const prefix = `ORC-${year}-`;
+    const sb = getSupabaseClient();
+    let maxSeq = 0;
+
+    if (sb) {
+      const { data, error } = await sb
+        .from('quotes')
+        .select('quote_number')
+        .ilike('quote_number', `${prefix}%`);
+      if (error) throw new Error(error.message);
+      for (const row of data || []) {
+        const numStr = String((row as any).quote_number || '');
+        const match = numStr.match(/^ORC-\d{4}-(\d+)$/i);
+        if (match) {
+          const n = parseInt(match[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+    } else {
+      for (const q of this.state.quotes || []) {
+        const match = String(q.quote_number || '').match(/^ORC-\d{4}-(\d+)$/i);
+        if (match) {
+          const n = parseInt(match[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+    }
+
+    return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+  }
+
+  public async createQuote(
+    quoteData: Omit<Quote, 'id' | 'created_at' | 'updated_at' | 'items' | 'vet' | 'price_table_name'>,
+    itemsData: Array<Omit<QuoteItem, 'id' | 'quote_id' | 'created_at'>>
+  ): Promise<Quote> {
+    const nowIso = new Date().toISOString();
+    const quoteId = randomUUID();
+    const resolvedCreatedBy = this.isValidUuid(quoteData.created_by)
+      ? String(quoteData.created_by)
+      : null;
+
+    const quoteRow = {
+      id: quoteId,
+      quote_number: quoteData.quote_number,
+      vet_id: quoteData.vet_id || null,
+      price_table_id: quoteData.price_table_id || null,
+      client_name: quoteData.client_name || '',
+      clinic_name: quoteData.clinic_name || '',
+      phone: quoteData.phone || '',
+      email: quoteData.email || '',
+      patient_name: quoteData.patient_name || '',
+      species: quoteData.species || '',
+      total_amount: this.round2(Number(quoteData.total_amount || 0)),
+      valid_until: quoteData.valid_until || null,
+      status: quoteData.status || 'rascunho',
+      notes: quoteData.notes || '',
+      pdf_url: quoteData.pdf_url || null,
+      converted_order_id: quoteData.converted_order_id || null,
+      created_by: resolvedCreatedBy,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const itemRows: QuoteItem[] = itemsData.map((it) => ({
+      id: randomUUID(),
+      quote_id: quoteId,
+      exam_id: it.exam_id || null,
+      exam_code: String(it.exam_code || ''),
+      exam_name: String(it.exam_name || ''),
+      tube_type: String(it.tube_type || ''),
+      delivery_days: Number(it.delivery_days ?? 1),
+      delivery_time_label: String(it.delivery_time_label || '1 dia útil'),
+      quantity: Math.max(1, Number(it.quantity || 1)),
+      unit_price: this.round2(Number(it.unit_price || 0)),
+      subtotal: this.round2(Number(it.subtotal || 0)),
+      created_at: nowIso,
+    }));
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { error: qErr } = await sb.from('quotes').insert(quoteRow);
+      if (qErr) throw new Error(qErr.message);
+
+      if (itemRows.length > 0) {
+        const { error: iErr } = await sb.from('quote_items').insert(itemRows);
+        if (iErr) {
+          await sb.from('quotes').delete().eq('id', quoteId);
+          throw new Error(iErr.message);
+        }
+      }
+    } else {
+      if (!Array.isArray(this.state.quotes)) {
+        this.state.quotes = [];
+      }
+      this.state.quotes = [{ ...quoteRow, items: itemRows }, ...this.state.quotes];
+    }
+
+    const hydrated = await this.findQuoteById(quoteId);
+    if (!hydrated) {
+      return { ...quoteRow, items: itemRows };
+    }
+    return hydrated;
+  }
+
+  public async updateQuote(
+    id: string,
+    data: Partial<Pick<Quote, 'status' | 'notes' | 'valid_until' | 'converted_order_id' | 'pdf_url'>>
+  ): Promise<Quote> {
+    const existing = await this.findQuoteById(id);
+    if (!existing) {
+      throw new NotFoundError(`Orçamento '${id}' não encontrado.`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, any> = { updated_at: nowIso };
+    if (data.status !== undefined) patch.status = data.status;
+    if (data.notes !== undefined) patch.notes = data.notes;
+    if (data.valid_until !== undefined) patch.valid_until = data.valid_until;
+    if (data.converted_order_id !== undefined) patch.converted_order_id = data.converted_order_id;
+    if (data.pdf_url !== undefined) patch.pdf_url = data.pdf_url;
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { error } = await sb.from('quotes').update(patch).eq('id', id);
+      if (error) throw new Error(error.message);
+    } else {
+      this.state.quotes = (this.state.quotes || []).map((q) =>
+        q.id === id ? { ...q, ...patch } : q
+      );
+    }
+
+    const refreshed = await this.findQuoteById(id);
+    if (!refreshed) {
+      throw new NotFoundError(`Orçamento '${id}' não encontrado.`);
+    }
+    return refreshed;
+  }
+
+  public async deleteQuote(id: string): Promise<void> {
+    const existing = await this.findQuoteById(id);
+    if (!existing) {
+      throw new NotFoundError(`Orçamento '${id}' não encontrado.`);
+    }
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { error } = await sb.from('quotes').delete().eq('id', id);
+      if (error) throw new Error(error.message);
+    } else {
+      this.state.quotes = (this.state.quotes || []).filter((q) => q.id !== id);
+    }
   }
 }
 

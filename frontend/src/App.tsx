@@ -1036,6 +1036,30 @@ export const App: React.FC = () => {
                               </div>
                             )}
                           </div>
+
+                          <button
+                            type="button"
+                            title="Orçamentos"
+                            onClick={() => {
+                              if (currentView !== 'internal') handleNavigate('internal');
+                              setInternalTab('quotes');
+                              setInternalTabNonce((n) => n + 1);
+                              setMobileSidebarOpen(false);
+                            }}
+                            className={`w-full flex items-center ${
+                              sidebarCollapsed ? 'md:justify-center md:px-0' : 'px-3.5'
+                            } py-2.5 rounded-2xl text-[12.5px] font-semibold gap-3 transition cursor-pointer ${
+                              (currentView === 'internal' || currentView === 'login') &&
+                              internalTab === 'quotes'
+                                ? 'bg-[#0071e3] text-white shadow-xs'
+                                : 'text-[#1d1d1f] hover:bg-[#f5f5f7]'
+                            }`}
+                          >
+                            <FileText className="w-4 h-4 shrink-0" />
+                            <span className={`${sidebarCollapsed ? 'md:hidden' : ''} truncate`}>
+                              Orçamentos
+                            </span>
+                          </button>
                         </>
                       )}
                     </>

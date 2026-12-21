@@ -220,7 +220,7 @@ export const PARAMETER_ALIAS_GROUPS: string[][] = [
   ['hcm', 'hemoglobina corpuscular media'],
   ['chcm', 'concentracao de hemoglobina corpuscular media'],
   ['rdw', 'amplitude de distribuicao eritrocitaria'],
-  ['plaquetas', 'plaqueta', 'plt', 'trombocitos', 'contagem de plaquetas'],
+  ['plaquetas', 'plaqueta', 'plaq', 'plt', 'trombocitos', 'trombocito', 'contagem de plaquetas', 'contagem plaquetas', 'plaquetometria'],
   ['leucocitos totais', 'leucocitos', 'leucocito', 'wbc', 'globulos brancos'],
   ['bastonetes', 'bastonete', 'neutrofilos bastonetes', 'neutrofilos em bastao'],
   ['segmentados', 'segmentado', 'neutrofilos segmentados', 'neutrofilos'],
@@ -542,6 +542,28 @@ function splitSegmentHeaderAndValue(seg: string): { header: string; value: strin
  * na mesma linha (separados por "|", ";", "•", vírgula ou espaço) em linhas individuais,
  * preservando cabeçalhos entre colchetes "[...]" intactos.
  */
+const LEADING_SECTION_HEADER_RX =
+  /^(?:BIOQU[IÍ]MIC[OA]S?|ERITROGRAMA|LEUCOGRAMA|HEMOGRAMA|PERFIL\s+BIOQU[IÍ]MICO|PERFIL\s+RENAL|PERFIL\s+HEP[AÁ]TICO|URIN[AÁ]LISE|EXAME\s+F[IÍ]SICO|EXAME\s+QU[IÍ]MICO|SEDIMENTOSCOPIA)\s*:\s*/i;
+
+const TRAILING_SECTION_HEADER_RX =
+  /\s+(?:BIOQU[IÍ]MIC[OA]S?|ERITROGRAMA|LEUCOGRAMA|HEMOGRAMA|PLAQUETAS|PROTE[IÍ]NA\s+PLASM[AÁ]TICA|PERFIL\s+BIOQU[IÍ]MICO|PERFIL\s+RENAL|PERFIL\s+HEP[AÁ]TICO|URIN[AÁ]LISE)\s*:?\s*$/i;
+
+function unwrapLeadingSectionHeader(seg: string): string {
+  let cur = String(seg || '').trim();
+  for (let pass = 0; pass < 2; pass++) {
+    const match = cur.match(LEADING_SECTION_HEADER_RX);
+    if (!match) break;
+    const rest = cur.slice(match[0].length).trim();
+    if (!rest) break;
+    cur = rest;
+  }
+  return cur;
+}
+
+function stripTrailingSectionHeader(val: string): string {
+  return String(val || '').replace(TRAILING_SECTION_HEADER_RX, '').trim();
+}
+
 export function expandInlineReferenceSegments(rawLine: string): string[] {
   const trimmed = String(rawLine || '').trim();
   if (!trimmed) return [];
@@ -559,17 +581,42 @@ export function expandInlineReferenceSegments(rawLine: string): string[] {
       expanded.push(seg);
       continue;
     }
-    const splitInline = seg
+    const splitSectionHeaders = seg.replace(
+      /(?<=\S)\s+((?:BIOQU[IÍ]MIC[OA]S?|ERITROGRAMA|LEUCOGRAMA|HEMOGRAMA|PROTE[IÍ]NA\s+PLASM[AÁ]TICA|PERFIL\s+BIOQU[IÍ]MICO|PERFIL\s+RENAL|PERFIL\s+HEP[AÁ]TICO|URIN[AÁ]LISE)\s*:)/gi,
+      '\n$1'
+    );
+    const splitInline = splitSectionHeaders
       .replace(
         /(?:,\s*|(?<=(?:\d|%|\/(?:dL|L|uL|µL|mL|mm3|mm³)|fL|pg|\)))\s+)([A-ZÀ-Ý][A-Za-zÀ-ÿ0-9./()%\-\s]{1,42}:)(?=\s*(?:\d|[<>≤≥]|ate|até|menor|maior|nao|não|negativo|ausente))/g,
         '\n$1'
       )
       .split('\n')
-      .map((s) => s.trim().replace(/,+$/, '').trim())
+      .map((s) => unwrapLeadingSectionHeader(s.trim().replace(/,+$/, '').trim()))
       .filter(Boolean);
     expanded.push(...splitInline);
   }
-  return expanded;
+  const merged: string[] = [];
+  for (let i = 0; i < expanded.length; i++) {
+    const cur = expanded[i];
+    const next = expanded[i + 1];
+    const isStandaloneLabel =
+      !/^\[[^\]]+\]$/.test(cur) &&
+      !/\d/.test(cur) &&
+      cur.length <= 48 &&
+      (!cur.includes(':') || /:\s*$/.test(cur));
+    const nextLooksLikeRange =
+      typeof next === 'string' &&
+      !next.includes(':') &&
+      /^(?:[<>≤≥]\s*)?\d|^(?:ate|até|menor|maior|ausente|negativo)\b/i.test(next);
+
+    if (isStandaloneLabel && nextLooksLikeRange) {
+      merged.push(`${cur.replace(/:\s*$/, '').trim()}: ${next.trim()}`);
+      i += 1;
+      continue;
+    }
+    merged.push(cur);
+  }
+  return merged;
 }
 
 export function resolveSideBySideReference(
@@ -646,7 +693,8 @@ export function resolveSideBySideReference(
       const score = scoreHeaderMatch(fieldName, fieldLabel, header);
       if (score >= 55 && score > bestScore) {
         bestScore = score;
-        bestValue = hasExplicitSeparator ? value || '—' : seg;
+        const cleaned = stripTrailingSectionHeader(hasExplicitSeparator ? value : seg);
+        bestValue = cleaned || '—';
       }
     }
 
@@ -925,7 +973,13 @@ export function isHemogramaStructuredExam(
   }
 
   const normCode = String(exam?.code || '').trim().toUpperCase();
-  const isPureHemoCode = normCode === '057' || normCode === '200' || normCode === 'HEMO-01';
+  const baseCode = normCode.replace(/[A-Z]+$/, '');
+  const isPureHemoCode =
+    normCode === '057' ||
+    normCode === '200' ||
+    normCode === 'HEMO-01' ||
+    baseCode === '057' ||
+    baseCode === '200';
   return isPureHemoCode && (hasFilledEritro || hasFilledLeuco);
 }
 
@@ -1035,9 +1089,18 @@ export function buildHemogramaAndExtraSections(params: {
 
   // 2. Plaquetas
   const plaquetasKeys = ['plaquetas', 'plaqueta', 'contagem_de_plaquetas'];
-  if (findRawKey(plaquetasKeys)) {
+  const obsPlaquetasKeys = [
+    'observacao_plaquetas',
+    'observacoes_plaquetas',
+    'obs_plaquetas',
+    'nota_plaquetas',
+    'plaquetas_obs',
+    'observacoes_plaquetarias',
+  ];
+  if (findRawKey(plaquetasKeys) || findRawKey(obsPlaquetasKeys)) {
     hemogramaRows.push({ kind: 'section', label: 'PLAQUETAS' });
     pushSingleHemoRow(plaquetasKeys, 'Plaquetas', '/mm³');
+    pushSingleHemoRow(obsPlaquetasKeys, 'Observação Plaquetas', '');
   }
 
   // 3. Leucograma (com cálculo automático de /mm³ a partir de leucocitos_totais quando *_abs não vier preenchido)
@@ -1395,15 +1458,17 @@ export class ReportRendererService {
           }
           const rowBg = zebraIdx++ % 2 === 1 ? '#f8fbfb' : '#ffffff';
           const labelHtml = escapeHtml(decodeHtmlEntities(row.label));
-          const valHtml = escapeHtml(decodeHtmlEntities(row.valueText || ''));
+          const valHtml = escapeHtml(decodeHtmlEntities(row.valueText || '')).replace(/\r?\n/g, '<br/>');
           const absHtml = escapeHtml(decodeHtmlEntities(row.absoluteText || ''));
-          const refHtml =
-            row.kind === 'observation'
-              ? '—'
-              : formatReferenceLinesHtml(row.referenceText || '—');
+          const isObsRow = row.kind === 'observation';
+          const refHtml = isObsRow
+            ? '—'
+            : formatReferenceLinesHtml(row.referenceText || '—');
+          const valAlign = isObsRow ? 'left' : 'right';
+          const valWeight = isObsRow ? '500' : '700';
           return `<tr style="background:${rowBg};">
             <td style="padding:7px 10px;border:1px solid #cbd5e1;font-weight:600;color:#334155;vertical-align:top;">${labelHtml}</td>
-            <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#0b2240;font-weight:700;text-align:right;vertical-align:top;">${valHtml}</td>
+            <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#0b2240;font-weight:${valWeight};text-align:${valAlign};line-height:1.45;vertical-align:top;">${valHtml}</td>
             <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#0b2240;font-weight:600;text-align:right;vertical-align:top;">${absHtml}</td>
             <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#334155;font-size:11.5px;line-height:1.45;white-space:pre-line;vertical-align:top;">${refHtml}</td>
           </tr>`;
@@ -1416,7 +1481,7 @@ export class ReportRendererService {
           .map((item, idx) => {
             const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
             const labelHtml = escapeHtml(decodeHtmlEntities(item.label));
-            const valHtml = escapeHtml(decodeHtmlEntities(item.valueText));
+            const valHtml = escapeHtml(decodeHtmlEntities(item.valueText)).replace(/\r?\n/g, '<br/>');
             const refHtml = item.isObservation
               ? '—'
               : formatReferenceLinesHtml(item.referenceText || '—');
@@ -1458,7 +1523,7 @@ export class ReportRendererService {
           const fieldDef = exam.input_fields?.find((f) => f.field_name === key);
           const label = escapeHtml(decodeHtmlEntities(fieldDef?.field_label || key));
           const unit = fieldDef?.unit ? ` ${escapeHtml(decodeHtmlEntities(fieldDef.unit))}` : '';
-          const cleanVal = escapeHtml(decodeHtmlEntities(String(value ?? '')));
+          const cleanVal = escapeHtml(decodeHtmlEntities(String(value ?? ''))).replace(/\r?\n/g, '<br/>');
           const paramRef = formatReferenceLinesHtml(
             resolveSideBySideReference(
               key,

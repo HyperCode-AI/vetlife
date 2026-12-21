@@ -99,6 +99,70 @@ export class ReferenceResolverService {
     return refSpecies === patientSpecies;
   }
 
+  private deduplicateReferences(refs: ExamReference[], patientGender = 'AMBOS'): ExamReference[] {
+    const normPatientGender = this.normalizeGender(patientGender);
+    const isProfileBlock = (ref: ExamReference): boolean => {
+      const param = String(ref.parameter_name || '').trim();
+      if (!param) return true;
+      const content = sanitizeReferenceText(String(ref.reference_text_content || ''));
+      if (/[|\n;•]/.test(content)) return true;
+      return /\b(canin[oa]|felin[oa]|equin[oa]|bovin[oa]|filhote|adulto|senior|s[eê]nior|idoso|perfil|painel|check[\s-]?up|hemograma|eritrograma|leucograma)\b/i.test(
+        param
+      );
+    };
+
+    const pickBetter = (a: ExamReference, b: ExamReference): ExamReference => {
+      const aGender = this.normalizeGender(a.gender);
+      const bGender = this.normalizeGender(b.gender);
+      if (normPatientGender !== 'AMBOS') {
+        const aExactGender = aGender === normPatientGender ? 1 : 0;
+        const bExactGender = bGender === normPatientGender ? 1 : 0;
+        if (aExactGender !== bExactGender) return bExactGender > aExactGender ? b : a;
+      }
+      // Prefer higher min_age_days on inclusive boundary overlaps (e.g. 365 days -> 365-2920 over 180-365)
+      const aMin = Number(a.min_age_days ?? 0);
+      const bMin = Number(b.min_age_days ?? 0);
+      if (aMin !== bMin) return bMin > aMin ? b : a;
+      // Tie-breaker: narrower age range is more specific
+      const aSpan = Number(a.max_age_days ?? 9125) - aMin;
+      const bSpan = Number(b.max_age_days ?? 9125) - bMin;
+      if (aSpan !== bSpan) return bSpan < aSpan ? b : a;
+      return a;
+    };
+
+    const grouped = new Map<string, ExamReference>();
+    const seenContents = new Set<string>();
+
+    for (const ref of refs) {
+      const cleanText = sanitizeReferenceText(String(ref.reference_text_content || ''))
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+      const contentKey = `${ref.exam_id}|${cleanText}`;
+      if (cleanText && seenContents.has(contentKey)) {
+        continue;
+      }
+      if (cleanText) {
+        seenContents.add(contentKey);
+      }
+
+      const groupKey = [
+        ref.exam_id,
+        this.normalizeSpecies(ref.species),
+        isProfileBlock(ref) ? '__profile__' : String(ref.parameter_name || '').trim().toLowerCase(),
+      ].join('|');
+
+      const existing = grouped.get(groupKey);
+      if (!existing) {
+        grouped.set(groupKey, ref);
+      } else {
+        grouped.set(groupKey, pickBetter(existing, ref));
+      }
+    }
+
+    return Array.from(grouped.values());
+  }
+
   private filterByPatientDemographics(
     refs: ExamReference[],
     species: string,
@@ -124,11 +188,11 @@ export class ReferenceResolverService {
     });
 
     if (exactMatches.length > 0) {
-      return exactMatches;
+      return this.deduplicateReferences(exactMatches, normalizedGender);
     }
 
     // Fallback permitido APENAS dentro da mesma espécie (ou genérica), nunca outra espécie
-    return sameSpeciesRefs;
+    return this.deduplicateReferences(sameSpeciesRefs, normalizedGender);
   }
 
   public resolveReferencesForPatient(
@@ -142,13 +206,28 @@ export class ReferenceResolverService {
       allExams?: Exam[];
     }
   ): ExamReference[] {
-    const examRefs = allReferences.filter((ref) => ref.exam_id === examId);
-    const baseResolved = this.filterByPatientDemographics(examRefs, species, gender, ageDays);
-
     const inputFields = examContext?.inputFields || [];
     const allExams = examContext?.allExams || [];
     const examById = new Map(allExams.map((e) => [e.id, e]));
     const currentExam = examById.get(examId);
+
+    let examRefs = allReferences.filter((ref) => ref.exam_id === examId);
+    // Variant code fallback (e.g. 000VP -> 000, 057VP -> 057) when the variant has no direct refs yet
+    if (examRefs.length === 0 && currentExam?.code) {
+      const rawCode = String(currentExam.code).trim().toUpperCase();
+      const variantMatch = rawCode.match(/^(\d{1,3})[A-Z]{1,6}$/);
+      if (variantMatch) {
+        const baseCode = variantMatch[1].padStart(3, '0');
+        const baseExam = allExams.find(
+          (e) => e.id !== examId && String(e.code || '').trim().toUpperCase() === baseCode
+        );
+        if (baseExam) {
+          examRefs = allReferences.filter((ref) => ref.exam_id === baseExam.id);
+        }
+      }
+    }
+
+    const baseResolved = this.filterByPatientDemographics(examRefs, species, gender, ageDays);
 
     const combined = [...baseResolved];
     const seenIds = new Set(combined.map((r) => r.id));
@@ -156,10 +235,13 @@ export class ReferenceResolverService {
     // Herança automática de referências do [057] HEMOGRAMA COMPLETO em painéis compostos
     // (ex.: [000] PAINEL CHECK UP 1 – Hemograma, ALT, FA, Creatinina, Ureia...)
     const normCurrentCode = String(currentExam?.code || '').trim().toUpperCase();
+    const baseCurrentCode = normCurrentCode.replace(/[A-Z]+$/, '');
     const isPureHemograma =
       normCurrentCode === '057' ||
       normCurrentCode === '200' ||
       normCurrentCode === 'HEMO-01' ||
+      baseCurrentCode === '057' ||
+      baseCurrentCode === '200' ||
       examId === 'exam-hemograma';
 
     const hasHemogramaFields = inputFields.some((f) => {

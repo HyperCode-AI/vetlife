@@ -38,6 +38,7 @@ import { SearchableSelectField } from '../components/SearchablePickerModal';
 import { ExamMultiPicker } from '../components/ExamMultiPicker';
 import { PaginationBar } from '../components/PaginationBar';
 import { BillingSection } from '../components/BillingSection';
+import { QuotesSection } from '../components/QuotesSection';
 import {
   User,
   Exam,
@@ -49,6 +50,7 @@ import {
   Vet,
   Order,
   Invoice,
+  Quote,
   CollectionLabel,
   CollectionRequest,
   OperationalStats,
@@ -90,7 +92,8 @@ export type InternalTab =
   | 'routine'
   | 'launch'
   | 'settings'
-  | 'financial';
+  | 'financial'
+  | 'quotes';
 export type RoutineSubTab = 'list' | 'new' | 'collections';
 export type FinancialSubTab = 'overview' | 'billing';
 export type SettingsSubTab =
@@ -403,6 +406,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const [collectionStatusFilter, setCollectionStatusFilter] = useState('todos');
   const [convertingCollection, setConvertingCollection] = useState<CollectionRequest | null>(null);
   const [convertingVetMatched, setConvertingVetMatched] = useState(false);
+  const [convertingQuote, setConvertingQuote] = useState<Quote | null>(null);
   const [quickVetModal, setQuickVetModal] = useState<{
     name: string;
     email: string;
@@ -490,6 +494,8 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         return 'Configurações';
       case 'financial':
         return 'Dashboard Financeiro';
+      case 'quotes':
+        return 'Orçamentos';
       default:
         return 'Painel';
     }
@@ -523,6 +529,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     }
     if (tab === 'patients') return 'Cadastro & Listagem';
     if (tab === 'financial') return financialSubTab === 'billing' ? 'Faturamento' : 'Visão Financeira';
+    if (tab === 'quotes') return 'Orçamentos & Propostas';
     return 'Visão Geral';
   };
 
@@ -570,7 +577,9 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (!externalActiveTab) return;
     const isRestricted =
       user?.role !== 'admin' &&
-      (externalActiveTab === 'settings' || externalActiveTab === 'financial');
+      (externalActiveTab === 'settings' ||
+        externalActiveTab === 'financial' ||
+        externalActiveTab === 'quotes');
     const targetTab: InternalTab = isRestricted ? 'operational' : externalActiveTab;
     const targetRoutineSub: RoutineSubTab = externalRoutineSubTab || 'list';
     const targetSettingsSub: SettingsSubTab = externalSettingsTab || 'exams';
@@ -1032,6 +1041,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     setEditingOrderId(null);
     setConvertingCollection(null);
     setConvertingVetMatched(false);
+    setConvertingQuote(null);
     setRoutinePatientMode('existing');
     setRoutineSelectedPatientId('');
     setSelectedVetId('');
@@ -1079,6 +1089,62 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
   const handleClosePatientModal = () => {
     setPatientModalOpen(false);
     resetPatientModal();
+  };
+
+  const handleConvertQuoteToOrder = (quote: Quote) => {
+    resetOrderForm();
+    setConvertingQuote(quote);
+
+    if (quote.vet_id && vets.some((v) => v.id === quote.vet_id)) {
+      setSelectedVetId(quote.vet_id);
+    }
+    if (quote.price_table_id && priceTables.some((pt) => pt.id === quote.price_table_id)) {
+      setSelectedTableId(quote.price_table_id);
+    }
+
+    const quoteExamIds = Array.from(
+      new Set(
+        (quote.items || [])
+          .map((it) => it.exam_id)
+          .filter((id) => exams.some((e) => e.id === id))
+      )
+    );
+    setSelectedExamIds(quoteExamIds);
+
+    const quoteNotePrefix = `Orçamento ${quote.quote_number}`;
+    setOrderNotes(
+      quote.notes && quote.notes.trim()
+        ? `${quoteNotePrefix} — ${quote.notes.trim()}`
+        : quoteNotePrefix
+    );
+
+    if (quote.patient_name && quote.patient_name.trim()) {
+      const normPat = quote.patient_name.trim().toLowerCase();
+      const matchedPatient = patients.find(
+        (p) => p.name.trim().toLowerCase() === normPat
+      );
+      if (matchedPatient) {
+        setRoutinePatientMode('existing');
+        setRoutineSelectedPatientId(matchedPatient.id);
+      } else {
+        setRoutinePatientMode('new');
+        setPatientForm({
+          ...createEmptyPatientForm(),
+          name: quote.patient_name.trim(),
+          species: quote.species || 'Canino',
+          tutor_name: quote.client_name || '',
+          tutor_phone: quote.phone || '',
+          tutor_email: quote.email || '',
+        });
+      }
+    }
+
+    setRoutineSubTab('list');
+    setActiveTab('routine');
+    setOrderModalOpen(true);
+    showToast(
+      `Orçamento ${quote.quote_number} carregado em Novo Atendimento! Complete os dados e salve.`
+    );
   };
 
   const handleStartEditOrder = (ord: Order) => {
@@ -1455,7 +1521,10 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     try {
       const res = await api.loginInternal(loginEmail, loginPassword);
       setUser(res.user);
-      if (res.user.role === 'biomedical' && (activeTab === 'settings' || activeTab === 'financial')) {
+      if (
+        res.user.role === 'biomedical' &&
+        (activeTab === 'settings' || activeTab === 'financial' || activeTab === 'quotes')
+      ) {
         setActiveTab('operational');
       }
     } catch (err: any) {
@@ -1690,6 +1759,17 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (convertingCollection?.id) {
       try {
         await api.updateCollectionRequestStatus(convertingCollection.id, 'concluida');
+      } catch {
+        // ignore
+      }
+    }
+
+    if (convertingQuote?.id) {
+      try {
+        await api.updateQuote(convertingQuote.id, {
+          status: 'convertido',
+          converted_order_id: created.id,
+        });
       } catch {
         // ignore
       }
@@ -2156,8 +2236,9 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       { field_name: 'vcm', field_label: 'V.C.M.', field_type: 'number', unit: 'fL' },
       { field_name: 'hcm', field_label: 'H.C.M.', field_type: 'number', unit: 'pg' },
       { field_name: 'chcm', field_label: 'C.H.C.M.', field_type: 'number', unit: '%' },
-      { field_name: 'observacao_eritrograma', field_label: 'Observação Eritrograma', field_type: 'text' },
+      { field_name: 'observacao_eritrograma', field_label: 'Observação Eritrograma', field_type: 'textarea' },
       { field_name: 'plaquetas', field_label: 'Plaquetas', field_type: 'number', unit: '/mm³' },
+      { field_name: 'observacao_plaquetas', field_label: 'Observação Plaquetas', field_type: 'textarea' },
       { field_name: 'leucocitos_totais', field_label: 'Leucócitos Totais', field_type: 'number', unit: '/mm³' },
       { field_name: 'bastonetes_pct', field_label: 'Bastonetes (%)', field_type: 'number', unit: '%' },
       { field_name: 'segmentados_pct', field_label: 'Segmentados (%)', field_type: 'number', unit: '%' },
@@ -2165,7 +2246,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       { field_name: 'monocitos_pct', field_label: 'Monócitos (%)', field_type: 'number', unit: '%' },
       { field_name: 'eosinofilos_pct', field_label: 'Eosinófilos (%)', field_type: 'number', unit: '%' },
       { field_name: 'basofilos_pct', field_label: 'Basófilos (%)', field_type: 'number', unit: '%' },
-      { field_name: 'observacao_leucograma', field_label: 'Observação Leucograma', field_type: 'text' },
+      { field_name: 'observacao_leucograma', field_label: 'Observação Leucograma', field_type: 'textarea' },
       { field_name: 'proteina_plasmatica', field_label: 'Proteína Plasmática', field_type: 'number', unit: 'g/dL' },
     ];
 
@@ -3925,6 +4006,15 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
 
                   {/* Body */}
                   <div className="px-6 sm:px-7 py-4 sm:py-5 overflow-y-auto space-y-4 flex-1 min-w-0">
+                    {convertingQuote && (
+                      <div className="px-3.5 py-2.5 rounded-xl border bg-indigo-50 border-indigo-200 text-indigo-950 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                        <div className="min-w-0 truncate">
+                          <strong>Convertendo Orçamento {convertingQuote.quote_number}</strong>
+                          {convertingQuote.client_name ? ` • ${convertingQuote.client_name}` : ''}
+                          {' — '}Ao salvar o atendimento, o orçamento será marcado automaticamente como <strong>Convertido</strong>.
+                        </div>
+                      </div>
+                    )}
                     {convertingCollection && (
                       <div
                         className={`px-3.5 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-[11.5px] ${
@@ -7793,11 +7883,43 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
             <>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             <div className="bg-white p-4 sm:p-[28px] rounded-[24px] sm:rounded-[28px]">
-              <div className="text-[11px] sm:text-[12px] uppercase text-[#86868b]">Receita Bruta Mensal</div>
-              <div className="font-display text-[24px] sm:text-[32px] font-semibold text-[#1d1d1f] font-mono mt-1">
-                R$ {finStats.monthly_revenue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+              <div className="text-[11px] sm:text-[12px] uppercase text-[#86868b]">
+                {Number(finStats.total_discounts || 0) > 0
+                  ? 'Receita Líquida Mensal'
+                  : 'Receita Bruta Mensal'}
               </div>
-              <div className="text-[11px] sm:text-[12px] text-[#707070] mt-1">Faturamento de exames</div>
+              <div className="font-display text-[24px] sm:text-[32px] font-semibold text-[#1d1d1f] font-mono mt-1">
+                R${' '}
+                {Number(
+                  finStats.net_revenue ?? finStats.monthly_revenue ?? 0
+                ).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+              </div>
+              {Number(finStats.total_discounts || 0) > 0 ? (
+                <div className="text-[11px] text-[#5b6675] mt-1 space-y-0.5">
+                  <div>
+                    Receita Bruta:{' '}
+                    <span className="font-mono font-semibold text-[#1d1d1f]">
+                      R${' '}
+                      {Number(finStats.gross_revenue ?? 0).toLocaleString('pt-BR', {
+                        minimumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  <div className="text-emerald-700 font-medium">
+                    Descontos Concedidos:{' '}
+                    <span className="font-mono font-semibold">
+                      - R${' '}
+                      {Number(finStats.total_discounts || 0).toLocaleString('pt-BR', {
+                        minimumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[11px] sm:text-[12px] text-[#707070] mt-1">
+                  Faturamento de exames
+                </div>
+              )}
             </div>
 
             <div className="bg-white p-4 sm:p-[28px] rounded-[24px] sm:rounded-[28px]">
@@ -7887,6 +8009,19 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
             </>
           )}
         </div>
+      )}
+
+      {/* =====================================================================
+          ABA 6: MÓDULO DE ORÇAMENTOS (EXCLUSIVO ADMINISTRADOR)
+         ===================================================================== */}
+      {activeTab === 'quotes' && user.role === 'admin' && (
+        <QuotesSection
+          exams={exams}
+          vets={vets}
+          priceTables={priceTables}
+          onConvertToOrder={handleConvertQuoteToOrder}
+          onToast={showToast}
+        />
       )}
 
       {orderToDelete && (

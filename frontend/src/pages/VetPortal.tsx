@@ -1266,8 +1266,29 @@ export const VetPortal: React.FC<VetPortalProps> = ({
                       <div>
                         <div className="text-[10.5px] text-[#707070]">Valor da Fatura</div>
                         <div className="font-mono text-[17px] font-bold text-[#0b2240]">
-                          R$ {Number(inv.total_amount || 0).toFixed(2)}
+                          R$ {Number(inv.total_amount || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </div>
+                        {Number(inv.discount_percent || 0) > 0 && (
+                          <div
+                            className="text-[10.5px] text-emerald-700 font-medium mt-0.5"
+                            title={inv.discount_reason || undefined}
+                          >
+                            Bruto R${' '}
+                            {Number(
+                              inv.subtotal_amount ??
+                                Number(inv.total_amount || 0) + Number(inv.discount_amount || 0)
+                            ).toLocaleString('pt-BR', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}{' '}
+                            • Desc. {Number(inv.discount_percent)}% (-R${' '}
+                            {Number(inv.discount_amount || 0).toLocaleString('pt-BR', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                            )
+                          </div>
+                        )}
                         {inv.due_date && (
                           <div className="text-[11px] text-[#5b6675]">
                             Vencimento: {inv.due_date.split('-').reverse().join('/')}

@@ -116,6 +116,9 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
   const [referenceMonth, setReferenceMonth] = useState(getCurrentMonthRef);
   const [dueDate, setDueDate] = useState('');
   const [invoiceNotes, setInvoiceNotes] = useState('');
+  const [discountPercentInput, setDiscountPercentInput] = useState<string>('0');
+  const [discountReason, setDiscountReason] = useState<string>('');
+  const [markAsCourtesyPaid, setMarkAsCourtesyPaid] = useState<boolean>(false);
   const [boletoFileName, setBoletoFileName] = useState('');
   const [boletoBase64, setBoletoBase64] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -175,6 +178,24 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
   const selectedTotalAmount = useMemo(
     () => selectedOrders.reduce((acc, o) => acc + (Number(o.total_amount) || 0), 0),
     [selectedOrders]
+  );
+
+  const parsedDiscountPercent = useMemo(() => {
+    const normalized = String(discountPercentInput || '0').replace(',', '.').trim();
+    const num = Number(normalized);
+    if (!Number.isFinite(num) || num < 0) return 0;
+    if (num > 100) return 100;
+    return Math.round(num * 100) / 100;
+  }, [discountPercentInput]);
+
+  const liveDiscountAmount = useMemo(
+    () => Math.round(selectedTotalAmount * (parsedDiscountPercent / 100) * 100) / 100,
+    [selectedTotalAmount, parsedDiscountPercent]
+  );
+
+  const liveNetTotalAmount = useMemo(
+    () => Math.max(0, Math.round((selectedTotalAmount - liveDiscountAmount) * 100) / 100),
+    [selectedTotalAmount, liveDiscountAmount]
   );
 
   const filteredInvoices = useMemo(() => {
@@ -354,6 +375,9 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
     setReferenceMonth(getCurrentMonthRef());
     setDueDate('');
     setInvoiceNotes('');
+    setDiscountPercentInput('0');
+    setDiscountReason('');
+    setMarkAsCourtesyPaid(false);
     setBoletoFileName('');
     setBoletoBase64('');
     setInvoiceModalOpen(true);
@@ -362,6 +386,13 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeVetId || selectedOrders.length === 0) return;
+
+    const rawDiscount = Number(String(discountPercentInput || '0').replace(',', '.').trim());
+    if (!Number.isFinite(rawDiscount) || rawDiscount < 0 || rawDiscount > 100) {
+      onToast('Informe um percentual de desconto válido entre 0% e 100%.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const created = await api.createInvoice({
@@ -374,14 +405,22 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
         boleto_filename: boletoFileName || undefined,
         boleto_pdf_base64: boletoBase64 || undefined,
         notes: invoiceNotes.trim() || undefined,
+        discount_percent: parsedDiscountPercent,
+        discount_reason: discountReason.trim() || undefined,
+        mark_as_courtesy_paid: parsedDiscountPercent === 100 ? markAsCourtesyPaid : false,
       });
       setInvoiceModalOpen(false);
       setSelectedOrderIds([]);
       await onRefresh();
+      const discountNote =
+        Number(created.discount_percent || 0) > 0
+          ? ` (Desc. ${Number(created.discount_percent)}%)`
+          : '';
+      const paidNote = created.status === 'pago' ? ' — Marcada como Pago (Cortesia)!' : '!';
       onToast(
-        `Fatura ${created.invoice_number} gerada com ${selectedOrders.length} atendimento(s) (Total: R$ ${Number(
-          created.total_amount
-        ).toFixed(2)})!`
+        `Fatura ${created.invoice_number} gerada com ${selectedOrders.length} atendimento(s) — Líquido: R$ ${formatCurrency(
+          Number(created.total_amount)
+        )}${discountNote}${paidNote}`
       );
     } catch (err: any) {
       onToast(err?.message || 'Erro ao gerar fatura.');
@@ -694,6 +733,11 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
                 <div className="font-mono text-[15px] sm:text-[16px] font-bold text-white mt-1">
                   R$ {formatCurrency(reportData.summary.totalAmount)}
                 </div>
+                {reportData.summary.totalDiscounts > 0 && (
+                  <div className="text-[10px] text-emerald-300 mt-0.5">
+                    Desc.: -R$ {formatCurrency(reportData.summary.totalDiscounts)}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1073,8 +1117,26 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
                           ? inv.due_date.split('-').reverse().join('/')
                           : 'Não definido'}
                       </td>
-                      <td className="py-2.5 px-3 font-mono font-bold text-[#0b2240] whitespace-nowrap">
-                        R$ {Number(inv.total_amount || 0).toFixed(2)}
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <div className="font-mono font-bold text-[#0b2240]">
+                          R$ {formatCurrency(Number(inv.total_amount || 0))}
+                        </div>
+                        {Number(inv.discount_percent || 0) > 0 && (
+                          <div
+                            className="text-[10px] text-emerald-700 font-medium mt-0.5"
+                            title={inv.discount_reason || undefined}
+                          >
+                            Bruto R${' '}
+                            {formatCurrency(
+                              Number(
+                                inv.subtotal_amount ??
+                                  Number(inv.total_amount || 0) + Number(inv.discount_amount || 0)
+                              )
+                            )}{' '}
+                            • Desc. {Number(inv.discount_percent)}% (-R${' '}
+                            {formatCurrency(Number(inv.discount_amount || 0))})
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         {inv.status === 'pago' ? (
@@ -1201,19 +1263,110 @@ export const BillingSection: React.FC<BillingSectionProps> = ({
               </button>
             </div>
 
-            <div className="p-3.5 rounded-2xl bg-[#0b2240] text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <DollarSign className="w-5 h-5 text-[#7fdbea]" />
-                <div>
-                  <div className="text-[11px] text-white/75">Valor Total da Fatura</div>
-                  <div className="text-[11px] text-white/60">
-                    {selectedOrders.length} atendimento(s) mudarão para "Aguardando Pagamento"
+            <div className="p-4 rounded-2xl bg-[#0b2240] text-white space-y-2.5">
+              <div className="flex items-center justify-between text-[12px] text-white/80">
+                <span>Subtotal Bruto ({selectedOrders.length} atendimento(s))</span>
+                <span className="font-mono font-semibold">
+                  R$ {formatCurrency(selectedTotalAmount)}
+                </span>
+              </div>
+
+              {parsedDiscountPercent > 0 && (
+                <div className="flex items-center justify-between text-[12px] text-emerald-300">
+                  <span>Desconto ({parsedDiscountPercent}%)</span>
+                  <span className="font-mono font-semibold">
+                    - R$ {formatCurrency(liveDiscountAmount)}
+                  </span>
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-white/15 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <DollarSign className="w-5 h-5 text-[#7fdbea] shrink-0" />
+                  <div>
+                    <div className="text-[11px] font-semibold text-[#7fdbea] uppercase tracking-wide">
+                      Total Líquido da Fatura
+                    </div>
+                    <div className="text-[11px] text-white/65">
+                      {parsedDiscountPercent === 100 && markAsCourtesyPaid
+                        ? `${selectedOrders.length} atendimento(s) serão marcados como "Pago (Cortesia)"`
+                        : `${selectedOrders.length} atendimento(s) mudarão para "Aguardando Pagamento"`}
+                    </div>
                   </div>
                 </div>
+                <div className="font-mono text-[22px] font-bold whitespace-nowrap">
+                  R$ {formatCurrency(liveNetTotalAmount)}
+                </div>
               </div>
-              <div className="font-mono text-[20px] font-bold">
-                R$ {selectedTotalAmount.toFixed(2)}
+            </div>
+
+            {/* Desconto em % (exclusivo do Faturamento) */}
+            <div className="p-3.5 rounded-2xl bg-[#f8fafc] border border-slate-200/80 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] font-semibold text-[#5b6675] mb-1">
+                    Desconto (%)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.01"
+                      value={discountPercentInput}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDiscountPercentInput(val);
+                        const num = Number(val.replace(',', '.'));
+                        if (num !== 100 && markAsCourtesyPaid) {
+                          setMarkAsCourtesyPaid(false);
+                        }
+                      }}
+                      placeholder="0"
+                      className="w-full pl-3 pr-8 py-2 rounded-xl bg-white border border-slate-200 text-[13px] font-mono font-semibold text-[#1d1d1f]"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[12px] font-semibold text-[#707070] pointer-events-none">
+                      %
+                    </span>
+                  </div>
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] font-semibold text-[#5b6675] mb-1">
+                    Valor do Desconto
+                  </label>
+                  <div className="w-full px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200/70 text-[13px] font-mono font-bold text-emerald-700">
+                    - R$ {formatCurrency(liveDiscountAmount)}
+                  </div>
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] font-semibold text-[#5b6675] mb-1">
+                    Motivo do Desconto (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={discountReason}
+                    onChange={(e) => setDiscountReason(e.target.value)}
+                    placeholder="Ex: Acordo mensal, Cortesia"
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-[12.5px] text-[#1d1d1f]"
+                  />
+                </div>
               </div>
+
+              {parsedDiscountPercent === 100 && (
+                <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={markAsCourtesyPaid}
+                    onChange={(e) => setMarkAsCourtesyPaid(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                  />
+                  <span className="text-[12px] font-semibold text-emerald-900">
+                    Já marcar automaticamente como Pago (Cortesia)
+                  </span>
+                </label>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

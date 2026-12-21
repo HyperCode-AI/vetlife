@@ -73,8 +73,9 @@ const HEMOGRAMA_FIELDS: FieldBlueprint[] = [
   fNum('vcm', 'V.C.M.', 'fL', false),
   fNum('hcm', 'H.C.M', 'Pg', false),
   fNum('chcm', 'C.H.C.M.', '%', false),
-  fText('observacao_eritrograma', 'Observação Eritrograma', '', false),
+  fArea('observacao_eritrograma', 'Observação Eritrograma', false),
   fNum('plaquetas', 'Plaquetas', '/mm³', true),
+  fArea('observacao_plaquetas', 'Observação Plaquetas', false),
   fNum('leucocitos_totais', 'Leucócitos Totais', '/mm³', true),
   fNum('bastonetes_rel', 'Bastonetes (%)', '%', false),
   fNum('bastonetes_abs', 'Bastonetes (/mm³)', '/mm³', false),
@@ -88,7 +89,7 @@ const HEMOGRAMA_FIELDS: FieldBlueprint[] = [
   fNum('eosinofilos_abs', 'Eosinófilos (/mm³)', '/mm³', false),
   fNum('basofilos_rel', 'Basófilos (%)', '%', false),
   fNum('basofilos_abs', 'Basófilos (/mm³)', '/mm³', false),
-  fText('observacao_leucograma', 'Observação Leucograma', '', false),
+  fArea('observacao_leucograma', 'Observação Leucograma', false),
   fNum('proteinas_plasmaticas', 'Proteínas Plasmáticas', 'g/dL', false),
   fText('material', 'Material', '', false),
   fText('metodo', 'Método', '', false),
@@ -100,8 +101,11 @@ const HEMOGRAMA_RESUMIDO_FIELDS: FieldBlueprint[] = [
   fNum('hematocrito', 'Hematócrito', '%', true),
   fNum('vcm', 'V.C.M.', 'fL', false),
   fNum('chcm', 'C.H.C.M.', '%', false),
+  fArea('observacao_eritrograma', 'Observação Eritrograma', false),
   fNum('plaquetas', 'Plaquetas', '/mm³', true),
+  fArea('observacao_plaquetas', 'Observação Plaquetas', false),
   fNum('leucocitos_totais', 'Leucócitos Totais', '/mm³', true),
+  fArea('observacao_leucograma', 'Observação Leucograma', false),
   fNum('proteinas_plasmaticas', 'Proteínas Plasmáticas', 'g/dL', false),
 ];
 
@@ -686,7 +690,7 @@ const CODE_TEMPLATES: Record<string, ExamTemplateConfig> = {
     default_report_html: null,
     input_fields: [
       fNum('plaquetas', 'Contagem de Plaquetas', '/mm³'),
-      fText('observacoes', 'Observações Plaquetárias', '', false),
+      fArea('observacoes', 'Observações Plaquetárias', false),
     ],
   },
   '053': {
@@ -1346,20 +1350,48 @@ function slugifyFieldName(raw: string): string {
 }
 
 /**
+ * Normalizes catalog exam codes and extracts base numeric code for variant suffixes
+ * (e.g. "000VP" -> "000", "057VP" -> "057", "001VP" -> "001") so partner/price-variant
+ * exams inherit the exact same structured fields and report template as the base exam.
+ */
+export function extractBaseCatalogCode(rawCode: string): string {
+  const trimmed = String(rawCode || '').trim().toUpperCase();
+  if (!trimmed) return '';
+  if (/^\d{1,3}$/.test(trimmed)) {
+    return trimmed.padStart(3, '0');
+  }
+  const variantMatch = trimmed.match(/^(\d{1,3})[A-Z]{1,6}$/);
+  if (variantMatch) {
+    return variantMatch[1].padStart(3, '0');
+  }
+  return trimmed;
+}
+
+/**
  * Resolves the exact dynamic input fields, report_mode, and optional default_report_html
- * for ANY exam in the 2026 VetLife catalog (195 exams).
+ * for ANY exam in the 2026 VetLife catalog (195 exams) and variant codes (e.g. 000VP).
  */
 export function resolveExamTemplateConfig(item: CatalogExam2026Item): ExamTemplateConfig {
-  const code = String(item.code || '').trim().padStart(3, '0');
+  const rawUpper = String(item.code || '').trim().toUpperCase();
+  const exactCode = /^\d{1,3}$/.test(rawUpper) ? rawUpper.padStart(3, '0') : rawUpper;
+  const baseCode = extractBaseCatalogCode(rawUpper);
 
-  // 1. Explicit code mapping
-  if (CODE_TEMPLATES[code]) {
-    return CODE_TEMPLATES[code];
+  // 1. Explicit code mapping (exact code first, then base catalog code for variants like 000VP)
+  if (CODE_TEMPLATES[exactCode]) {
+    return CODE_TEMPLATES[exactCode];
+  }
+  if (baseCode && CODE_TEMPLATES[baseCode]) {
+    return CODE_TEMPLATES[baseCode];
   }
 
   // 2. PCR panels (029 - 050)
-  if (PCR_PANEL_PATHOGENS[code]) {
-    const pathogenFields = PCR_PANEL_PATHOGENS[code].map(([key, label]) =>
+  const pcrCode = PCR_PANEL_PATHOGENS[exactCode]
+    ? exactCode
+    : baseCode && PCR_PANEL_PATHOGENS[baseCode]
+      ? baseCode
+      : '';
+  if (pcrCode) {
+    const pathogenFields = PCR_PANEL_PATHOGENS[pcrCode].map(([key, label]) =>
       fSelect(key, label, PCR_OPTIONS, true)
     );
     return {
@@ -1374,13 +1406,13 @@ export function resolveExamTemplateConfig(item: CatalogExam2026Item): ExamTempla
   }
 
   // 3. Individual numeric Biochemistry & Endocrinology exams
-  if (NUMERIC_EXAM_UNIT[code]) {
-    const spec = NUMERIC_EXAM_UNIT[code];
+  const numSpec = NUMERIC_EXAM_UNIT[exactCode] || (baseCode ? NUMERIC_EXAM_UNIT[baseCode] : undefined);
+  if (numSpec) {
     return {
       report_mode: 'structured',
       default_report_html: null,
       input_fields: [
-        fNum(spec.field, spec.label, spec.unit, true),
+        fNum(numSpec.field, numSpec.label, numSpec.unit, true),
         fSelect('aspecto_soro', 'Aspecto da Amostra', ASPECTO_SORO_OPTIONS, false),
         fText('observacoes', 'Observações', '', false),
       ],

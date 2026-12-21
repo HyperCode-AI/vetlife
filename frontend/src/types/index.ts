@@ -165,17 +165,64 @@ export interface Invoice {
   period_start?: string | null;
   period_end?: string | null;
   due_date?: string | null;
+  subtotal_amount?: number;
+  discount_percent?: number;
+  discount_amount?: number;
+  discount_reason?: string;
   total_amount: number;
   status: InvoiceStatus;
   boleto_filename?: string;
   boleto_pdf_url?: string | null;
   notes?: string;
   paid_at?: string | null;
+  created_by?: string | null;
   created_at: string;
   vet?: Vet;
   orders?: Order[];
   order_ids?: string[];
   orders_count?: number;
+}
+
+export type QuoteStatus = 'rascunho' | 'enviado' | 'aprovado' | 'convertido' | 'cancelado';
+
+export interface QuoteItem {
+  id?: string;
+  quote_id?: string;
+  exam_id: string;
+  exam_code: string;
+  exam_name: string;
+  tube_type: string;
+  delivery_days: number;
+  delivery_time_label?: string;
+  quantity: number;
+  unit_price: number;
+  subtotal: number;
+  created_at?: string;
+}
+
+export interface Quote {
+  id: string;
+  quote_number: string;
+  vet_id?: string | null;
+  price_table_id?: string | null;
+  client_name: string;
+  clinic_name: string;
+  phone: string;
+  email: string;
+  patient_name: string;
+  species: string;
+  total_amount: number;
+  valid_until: string;
+  status: QuoteStatus;
+  notes: string;
+  pdf_url?: string | null;
+  converted_order_id?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  updated_at?: string;
+  items: QuoteItem[];
+  vet?: Vet;
+  price_table_name?: string;
 }
 
 export interface Order {
@@ -247,6 +294,9 @@ export interface OperationalStats {
 export interface FinancialStats {
   total_revenue: number;
   monthly_revenue: number;
+  gross_revenue?: number;
+  total_discounts?: number;
+  net_revenue?: number;
   average_ticket: number;
   operational_costs: number;
   net_margin: number;

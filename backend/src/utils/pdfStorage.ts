@@ -1,5 +1,5 @@
 import zlib from 'zlib';
-import { Invoice, Order, ReportTemplate, SampleLabel, Signature } from '../domain/entities';
+import { Invoice, Order, Quote, ReportTemplate, SampleLabel, Signature } from '../domain/entities';
 import {
   buildHemogramaAndExtraSections,
   decodeHtmlEntities,
@@ -2123,6 +2123,8 @@ export interface BillingReportPdfSummary {
   invoices_count: number;
   orders_count: number;
   total_amount: number;
+  gross_amount?: number;
+  total_discounts?: number;
   paid_amount: number;
   pending_payment_amount: number;
   unbilled_amount: number;
@@ -2283,6 +2285,18 @@ export function buildBillingReportPdfBuffer(data: BillingReportPdfData): Buffer 
     )}`,
     size: 8,
   });
+  const totalDiscountsVal = Number(summary.total_discounts || 0);
+  const grossVal =
+    summary.gross_amount !== undefined
+      ? Number(summary.gross_amount)
+      : Number(summary.total_amount || 0) + totalDiscountsVal;
+  lines.push({
+    text: `Total Bruto: ${formatBrl(grossVal).padEnd(15, ' ')} | Total de Descontos: ${formatBrl(
+      totalDiscountsVal
+    ).padEnd(14, ' ')} | Liquido: ${formatBrl(summary.total_amount)}`,
+    size: 8,
+    bold: totalDiscountsVal > 0,
+  });
 
   // Secao 1: Faturas
   lines.push({ text: '', size: 6 });
@@ -2325,6 +2339,21 @@ export function buildBillingReportPdfBuffer(data: BillingReportPdfData): Buffer 
         const c6 = (r === 0 ? stCol : '').padEnd(13, ' ');
         const c7 = (r === 0 ? valCol : '').padStart(12, ' ');
         lines.push({ text: `${c1} | ${c2} | ${c3} | ${c4} | ${c5} | ${c6} | ${c7}`, size: 7.5 });
+      }
+
+      const discPct = Number(inv.discount_percent || 0);
+      const discAmt = Number(inv.discount_amount || 0);
+      if (discPct > 0 || discAmt > 0) {
+        const subAmt = Number(inv.subtotal_amount || Number(inv.total_amount || 0) + discAmt);
+        const reasonPart = inv.discount_reason ? ` | Motivo: ${inv.discount_reason}` : '';
+        const discSummary = `   Desconto aplicado: Bruto ${formatBrl(subAmt)} | Desc. ${discPct
+          .toFixed(2)
+          .replace(/\.00$/, '')}% (-${formatBrl(discAmt)}) | Liquido ${formatBrl(
+          Number(inv.total_amount || 0)
+        )}${reasonPart}`;
+        for (const dLine of wrapPlainLine(discSummary, 104)) {
+          lines.push({ text: dLine, size: 7 });
+        }
       }
     }
   }
@@ -2456,6 +2485,435 @@ export function buildBillingReportPdfBuffer(data: BillingReportPdfData): Buffer 
       stream,
       'latin1'
     )} >>\nstream\n${stream}endstream\nendobj\n`;
+  }
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (let id = 1; id < nextObjId; id++) {
+    offsets[id] = Buffer.byteLength(pdf, 'latin1');
+    pdf += objects[id];
+  }
+
+  const xrefPos = Buffer.byteLength(pdf, 'latin1');
+  pdf += `xref\n0 ${nextObjId}\n0000000000 65535 f \n`;
+  for (let id = 1; id < nextObjId; id++) {
+    pdf += `${String(offsets[id]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${nextObjId} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+
+  return Buffer.from(pdf, 'latin1');
+}
+
+function translateQuoteStatus(status?: string): string {
+  switch (status) {
+    case 'rascunho':
+      return 'Rascunho';
+    case 'enviado':
+      return 'Enviado';
+    case 'aprovado':
+      return 'Aprovado';
+    case 'convertido':
+      return 'Convertido em Pedido';
+    case 'cancelado':
+      return 'Cancelado';
+    default:
+      return String(status || 'Rascunho');
+  }
+}
+
+/**
+ * Gera um documento PDF 1.4 A4 (595x842 pt) padronizado VetLife para Orçamentos (Quotes).
+ * Exibe Cabeçalho VetLife, Dados do Destinatário, Tabela de Exames (Código, Exame,
+ * Tubo/Amostra, Prazo, Qtd, Valor Unit., Subtotal), Total Geral, Maior Prazo, Validade e Observações.
+ */
+export function buildQuotePdfBuffer(quote: Quote): Buffer {
+  const PAGE_W = 595;
+  const PAGE_H = 842;
+  const MARGIN_L = 32;
+  const MARGIN_R = 32;
+  const CONTENT_W = PAGE_W - MARGIN_L - MARGIN_R; // 531 pt
+
+  const NAVY = '0.043 0.133 0.251'; // #0b2240
+  const TEAL_DARK = '0.051 0.310 0.267'; // #0D4F44
+  const TEAL = '0.067 0.541 0.541'; // #118a8a
+  const MINT_BG = '0.910 0.957 0.949'; // #E8F4F2
+  const SLATE_BG = '0.973 0.980 0.988'; // #F8FAFC
+  const BORDER = '0.796 0.835 0.882'; // #CBD5E1
+  const TEXT_DARK = '0.059 0.090 0.165'; // #0f172a
+  const TEXT_MUTED = '0.392 0.455 0.545'; // #64748b
+  const WHITE = '1 1 1';
+
+  const rectFill = (x: number, y: number, w: number, h: number, rgb: string) =>
+    `${rgb} rg\n${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)} re f\n`;
+
+  const rectStroke = (x: number, y: number, w: number, h: number, rgb: string, lw = 0.6) =>
+    `${lw} w\n${rgb} RG\n${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)} re S\n`;
+
+  const hLine = (x1: number, x2: number, y: number, rgb: string, lw = 0.7) =>
+    `${lw} w\n${rgb} RG\n${x1.toFixed(1)} ${y.toFixed(1)} m ${x2.toFixed(1)} ${y.toFixed(1)} l S\n`;
+
+  const drawText = (
+    text: string,
+    x: number,
+    y: number,
+    size: number,
+    bold = false,
+    rgb = TEXT_DARK
+  ) => {
+    const fontRef = bold ? '/F2' : '/F1';
+    return `BT\n${rgb} rg\n${fontRef} ${size} Tf\n1 0 0 1 ${x.toFixed(1)} ${y.toFixed(
+      1
+    )} Tm\n(${encodePdfWinAnsiLiteral(text)}) Tj\nET\n`;
+  };
+
+  const drawTextRight = (
+    text: string,
+    rightX: number,
+    y: number,
+    size: number,
+    bold = false,
+    rgb = TEXT_DARK
+  ) => {
+    const approxWidth = text.length * size * (bold ? 0.54 : 0.50);
+    const x = Math.max(MARGIN_L, rightX - approxWidth);
+    return drawText(text, x, y, size, bold, rgb);
+  };
+
+  const items = Array.isArray(quote.items) ? quote.items : [];
+  const emittedStr = formatDateBr(quote.created_at);
+  const validUntilStr = quote.valid_until ? formatDateBr(quote.valid_until) : '15 dias a partir da emissão';
+
+  let maxDeliveryDays = 0;
+  let maxDeliveryLabel = 'A confirmar';
+  for (const it of items) {
+    const d = Number(it.delivery_days ?? 0);
+    if (d >= maxDeliveryDays) {
+      maxDeliveryDays = d;
+      maxDeliveryLabel =
+        it.delivery_time_label && it.delivery_time_label.trim()
+          ? it.delivery_time_label.trim()
+          : d === 0
+          ? 'Mesmo dia'
+          : d === 1
+          ? '1 dia útil'
+          : `${d} dias úteis`;
+    }
+  }
+  if (items.length === 0) {
+    maxDeliveryLabel = '-';
+  }
+
+  const pageStreams: string[] = [];
+  let stream = '';
+  let y = PAGE_H - 24;
+
+  const drawHeader = (isFirstPage: boolean) => {
+    stream += rectFill(0, PAGE_H - 8, PAGE_W, 8, NAVY);
+    stream += rectFill(0, PAGE_H - 12, PAGE_W, 4, TEAL_DARK);
+
+    y = PAGE_H - 28;
+    stream += rectFill(MARGIN_L, y - 34, 4, 38, TEAL_DARK);
+    stream += drawText('VETLIFE', MARGIN_L + 12, y - 8, 17, true, NAVY);
+    stream += drawText('DIAGNÓSTICOS VETERINÁRIOS', MARGIN_L + 12, y - 20, 8.5, true, TEAL);
+    stream += drawText('Laboratório Clínico Veterinário', MARGIN_L + 12, y - 30, 7.5, false, TEXT_MUTED);
+
+    stream += drawTextRight(
+      'R. La Salles, 424 - Mocoquinha, São Sebastião do Paraíso - MG',
+      PAGE_W - MARGIN_R,
+      y - 6,
+      7.5,
+      false,
+      TEXT_DARK
+    );
+    stream += drawTextRight(
+      'WhatsApp: (35) 98458-1997 | vetlifelab.com.br',
+      PAGE_W - MARGIN_R,
+      y - 17,
+      8,
+      true,
+      TEAL
+    );
+    stream += drawTextRight(
+      `ORÇAMENTO Nº ${quote.quote_number || quote.id}  |  Emissão: ${emittedStr}`,
+      PAGE_W - MARGIN_R,
+      y - 29,
+      8.5,
+      true,
+      NAVY
+    );
+
+    y -= 44;
+    stream += hLine(MARGIN_L, PAGE_W - MARGIN_R, y, NAVY, 1.4);
+    y -= 14;
+
+    if (isFirstPage) {
+      stream += rectFill(MARGIN_L, y - 20, CONTENT_W, 22, MINT_BG);
+      stream += rectStroke(MARGIN_L, y - 20, CONTENT_W, 22, BORDER, 0.5);
+      stream += drawText(
+        'PROPOSTA DE ORÇAMENTO LABORATORIAL',
+        MARGIN_L + 10,
+        y - 13,
+        10.5,
+        true,
+        NAVY
+      );
+      stream += drawTextRight(
+        `Status: ${translateQuoteStatus(quote.status)}   |   Validade: ${validUntilStr}`,
+        PAGE_W - MARGIN_R - 10,
+        y - 13,
+        8,
+        true,
+        TEAL_DARK
+      );
+      y -= 30;
+
+      const boxH = 62;
+      stream += rectFill(MARGIN_L, y - boxH, CONTENT_W, boxH, SLATE_BG);
+      stream += rectStroke(MARGIN_L, y - boxH, CONTENT_W, boxH, BORDER, 0.6);
+      stream += rectFill(MARGIN_L, y - 16, CONTENT_W, 16, NAVY);
+      stream += drawText('DADOS DO DESTINATÁRIO', MARGIN_L + 8, y - 11.5, 8, true, WHITE);
+
+      const clientLabel = quote.client_name || quote.vet?.name || 'Não informado';
+      const clinicLabel = quote.clinic_name || quote.vet?.clinic_name || '-';
+      const phoneLabel = quote.phone || quote.vet?.phone || '-';
+      const emailLabel = quote.email || quote.vet?.email || '-';
+      const patientLabel = quote.patient_name || '-';
+      const speciesLabel = quote.species || '-';
+      const tableLabel = quote.price_table_name || 'Tabela Vigente VetLife';
+
+      const col1X = MARGIN_L + 8;
+      const col2X = MARGIN_L + 275;
+
+      stream += drawText(`Cliente / Vet.: ${clientLabel.slice(0, 42)}`, col1X, y - 29, 8, true, TEXT_DARK);
+      stream += drawText(`Clínica: ${clinicLabel.slice(0, 40)}`, col2X, y - 29, 8, false, TEXT_DARK);
+
+      stream += drawText(`Telefone: ${phoneLabel.slice(0, 32)}`, col1X, y - 41, 8, false, TEXT_DARK);
+      stream += drawText(`E-mail: ${emailLabel.slice(0, 42)}`, col2X, y - 41, 8, false, TEXT_DARK);
+
+      stream += drawText(
+        `Paciente: ${patientLabel.slice(0, 26)}   |   Espécie: ${speciesLabel.slice(0, 18)}`,
+        col1X,
+        y - 53,
+        8,
+        false,
+        TEXT_DARK
+      );
+      stream += drawText(`Tabela: ${tableLabel.slice(0, 40)}`, col2X, y - 53, 8, false, TEXT_MUTED);
+
+      y -= boxH + 14;
+    }
+  };
+
+  const COL_X = {
+    code: MARGIN_L,
+    name: MARGIN_L + 46,
+    tube: MARGIN_L + 208,
+    prazo: MARGIN_L + 320,
+    qty: MARGIN_L + 386,
+    unit: MARGIN_L + 414,
+    sub: MARGIN_L + 472,
+  };
+
+  const drawTableHeader = () => {
+    const h = 18;
+    stream += rectFill(MARGIN_L, y - h, CONTENT_W, h, TEAL_DARK);
+    const ty = y - 12.5;
+    stream += drawText('CÓDIGO', COL_X.code + 4, ty, 7.5, true, WHITE);
+    stream += drawText('EXAME', COL_X.name + 4, ty, 7.5, true, WHITE);
+    stream += drawText('TUBO / AMOSTRA', COL_X.tube + 4, ty, 7.5, true, WHITE);
+    stream += drawText('PRAZO (DIAS)', COL_X.prazo + 3, ty, 7.5, true, WHITE);
+    stream += drawText('QTD', COL_X.qty + 4, ty, 7.5, true, WHITE);
+    stream += drawTextRight('VALOR UNIT.', COL_X.sub - 4, ty, 7.5, true, WHITE);
+    stream += drawTextRight('SUBTOTAL', PAGE_W - MARGIN_R - 4, ty, 7.5, true, WHITE);
+    y -= h;
+  };
+
+  const startNewPage = (withTableHeader: boolean) => {
+    if (stream) {
+      pageStreams.push(stream);
+      stream = '';
+    }
+    drawHeader(false);
+    if (withTableHeader) {
+      drawTableHeader();
+    }
+  };
+
+  drawHeader(true);
+  drawTableHeader();
+
+  if (items.length === 0) {
+    stream += rectFill(MARGIN_L, y - 22, CONTENT_W, 22, SLATE_BG);
+    stream += rectStroke(MARGIN_L, y - 22, CONTENT_W, 22, BORDER, 0.4);
+    stream += drawText('Nenhum exame incluído neste orçamento.', MARGIN_L + 8, y - 14, 8, false, TEXT_MUTED);
+    y -= 24;
+  } else {
+    items.forEach((item, idx) => {
+      const nameLines = wrapPlainLine(item.exam_name || '-', 32);
+      const tubeLines = wrapPlainLine(item.tube_type || 'Tubo Padrão', 22);
+      const prazoText =
+        item.delivery_time_label && item.delivery_time_label.trim()
+          ? item.delivery_time_label.trim()
+          : item.delivery_days === 0
+          ? 'Mesmo dia'
+          : item.delivery_days === 1
+          ? '1 dia útil'
+          : `${item.delivery_days} dias úteis`;
+      const prazoLines = wrapPlainLine(prazoText, 13);
+
+      const maxLines = Math.max(1, nameLines.length, tubeLines.length, prazoLines.length);
+      const rowH = Math.max(18, maxLines * 10 + 7);
+
+      if (y - rowH < 105) {
+        startNewPage(true);
+      }
+
+      if (idx % 2 === 1) {
+        stream += rectFill(MARGIN_L, y - rowH, CONTENT_W, rowH, SLATE_BG);
+      }
+      stream += rectStroke(MARGIN_L, y - rowH, CONTENT_W, rowH, BORDER, 0.35);
+
+      const baseTextY = y - 11.5;
+      stream += drawText(String(item.exam_code || '-').slice(0, 9), COL_X.code + 4, baseTextY, 7.5, true, NAVY);
+
+      nameLines.forEach((ln, li) => {
+        stream += drawText(ln, COL_X.name + 4, baseTextY - li * 10, 7.5, false, TEXT_DARK);
+      });
+      tubeLines.forEach((ln, li) => {
+        stream += drawText(ln, COL_X.tube + 4, baseTextY - li * 10, 7, false, TEXT_MUTED);
+      });
+      prazoLines.forEach((ln, li) => {
+        stream += drawText(ln, COL_X.prazo + 3, baseTextY - li * 10, 7, false, TEXT_DARK);
+      });
+
+      stream += drawText(String(item.quantity || 1), COL_X.qty + 8, baseTextY, 7.5, false, TEXT_DARK);
+      stream += drawTextRight(
+        formatBrl(Number(item.unit_price || 0)),
+        COL_X.sub - 4,
+        baseTextY,
+        7.5,
+        false,
+        TEXT_DARK
+      );
+      stream += drawTextRight(
+        formatBrl(Number(item.subtotal || 0)),
+        PAGE_W - MARGIN_R - 4,
+        baseTextY,
+        7.5,
+        true,
+        NAVY
+      );
+
+      y -= rowH;
+    });
+  }
+
+  y -= 12;
+  if (y < 120) {
+    startNewPage(false);
+  }
+
+  const summaryH = 48;
+  stream += rectFill(MARGIN_L, y - summaryH, CONTENT_W, summaryH, MINT_BG);
+  stream += rectStroke(MARGIN_L, y - summaryH, CONTENT_W, summaryH, TEAL, 0.8);
+
+  stream += drawText('MAIOR PRAZO ESTIMADO', MARGIN_L + 10, y - 15, 7, true, TEXT_MUTED);
+  stream += drawText(maxDeliveryLabel.slice(0, 28), MARGIN_L + 10, y - 30, 10, true, NAVY);
+
+  stream += drawText('VALIDADE DO ORÇAMENTO', MARGIN_L + 195, y - 15, 7, true, TEXT_MUTED);
+  stream += drawText(validUntilStr, MARGIN_L + 195, y - 30, 10, true, NAVY);
+
+  stream += drawTextRight('TOTAL GERAL', PAGE_W - MARGIN_R - 12, y - 15, 7.5, true, TEAL_DARK);
+  stream += drawTextRight(
+    formatBrl(Number(quote.total_amount || 0)),
+    PAGE_W - MARGIN_R - 12,
+    y - 33,
+    13,
+    true,
+    NAVY
+  );
+
+  y -= summaryH + 14;
+
+  const obsLines = quote.notes && quote.notes.trim() ? wrapPlainLine(quote.notes.trim(), 96) : [];
+  if (obsLines.length > 0) {
+    const obsBoxH = Math.max(36, 20 + obsLines.length * 10.5);
+    if (y - obsBoxH < 64) {
+      startNewPage(false);
+    }
+    stream += rectFill(MARGIN_L, y - obsBoxH, CONTENT_W, obsBoxH, SLATE_BG);
+    stream += rectStroke(MARGIN_L, y - obsBoxH, CONTENT_W, obsBoxH, BORDER, 0.5);
+    stream += drawText('OBSERVAÇÕES', MARGIN_L + 8, y - 13, 8, true, NAVY);
+    obsLines.forEach((ln, li) => {
+      stream += drawText(ln, MARGIN_L + 8, y - 25 - li * 10.5, 7.8, false, TEXT_DARK);
+    });
+    y -= obsBoxH + 12;
+  }
+
+  if (y < 68) {
+    startNewPage(false);
+  }
+  stream += drawText(
+    'Valores sujeitos à confirmação de tabela vigente após a data de validade. Prazos contados em dias úteis após o recebimento da amostra no laboratório.',
+    MARGIN_L,
+    y - 4,
+    7,
+    false,
+    TEXT_MUTED
+  );
+
+  if (stream) {
+    pageStreams.push(stream);
+  }
+
+  const objects: string[] = [];
+  const pageObjectIds: number[] = [];
+  const contentObjectIds: number[] = [];
+  let nextObjId = 5;
+
+  for (let i = 0; i < pageStreams.length; i++) {
+    pageObjectIds.push(nextObjId++);
+    contentObjectIds.push(nextObjId++);
+  }
+
+  objects[1] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n';
+  objects[2] = `2 0 obj\n<< /Type /Pages /Kids [${pageObjectIds
+    .map((id) => `${id} 0 R`)
+    .join(' ')}] /Count ${pageObjectIds.length} >>\nendobj\n`;
+  objects[3] =
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n';
+  objects[4] =
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n';
+
+  const totalPages = pageStreams.length;
+  for (let i = 0; i < totalPages; i++) {
+    const pId = pageObjectIds[i];
+    const cId = contentObjectIds[i];
+    let pageContent = pageStreams[i];
+
+    pageContent += hLine(MARGIN_L, PAGE_W - MARGIN_R, 42, BORDER, 0.6);
+    pageContent += drawText(
+      'VetLife Diagnósticos Veterinários | vetlifelab.com.br | WhatsApp (35) 98458-1997',
+      MARGIN_L,
+      28,
+      7.5,
+      false,
+      TEXT_MUTED
+    );
+    pageContent += drawTextRight(
+      `Orçamento ${quote.quote_number || ''} | Página ${i + 1} de ${totalPages}`,
+      PAGE_W - MARGIN_R,
+      28,
+      7.5,
+      false,
+      TEXT_MUTED
+    );
+
+    objects[pId] = `${pId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cId} 0 R >>\nendobj\n`;
+    objects[cId] = `${cId} 0 obj\n<< /Length ${Buffer.byteLength(
+      pageContent,
+      'latin1'
+    )} >>\nstream\n${pageContent}endstream\nendobj\n`;
   }
 
   let pdf = '%PDF-1.4\n';

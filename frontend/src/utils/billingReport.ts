@@ -18,6 +18,8 @@ export interface BillingReportFilters {
 export interface BillingReportSummary {
   totalInvoices: number;
   totalOrders: number;
+  grossAmount: number;
+  totalDiscounts: number;
   totalAmount: number;
   paidAmount: number;
   awaitingAmount: number;
@@ -278,33 +280,59 @@ export function filterBillingReportData(params: {
   filteredInvoices = sortDescByCreated(filteredInvoices);
   filteredOrders = sortDescByCreated(filteredOrders);
 
-  // Compute summary without double counting
+  // Compute summary without double counting:
+  // Always unify billed totals to sum invoices.total_amount (net) rather than raw orders.total_amount,
+  // and sum unbilled orders separately, ensuring gross - totalDiscounts === totalAmount.
+  const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+
   let paidAmount = 0;
   let awaitingAmount = 0;
   let unbilledAmount = 0;
-  let cancelledAmount = filteredInvoices
-    .filter((inv) => inv.status === 'cancelado')
-    .reduce((sum, inv) => sum + Number(inv.total_amount || 0), 0);
+  let totalDiscounts = 0;
+  const cancelledAmount = round2(
+    filteredInvoices
+      .filter((inv) => inv.status === 'cancelado')
+      .reduce((sum, inv) => sum + Number(inv.total_amount || 0), 0)
+  );
 
-  if (filteredOrders.length > 0 && statusFilter !== 'cancelado') {
-    for (const ord of filteredOrders) {
-      const amount = Number(ord.total_amount || 0);
-      const paymentStatus = ord.payment_status || 'nao_faturado';
-      if (paymentStatus === 'pago') {
-        paidAmount += amount;
-      } else if (paymentStatus === 'aguardando_pagamento') {
-        awaitingAmount += amount;
-      } else {
-        unbilledAmount += amount;
+  if (statusFilter !== 'cancelado') {
+    const coveredInvoiceIds = new Set<string>();
+    const coveredOrderIds = new Set<string>();
+
+    for (const inv of filteredInvoices) {
+      if (inv.status === 'cancelado') continue;
+      coveredInvoiceIds.add(inv.id);
+      (inv.order_ids || []).forEach((id) => coveredOrderIds.add(id));
+      (inv.orders || []).forEach((o) => coveredOrderIds.add(o.id));
+
+      const netAmount = Number(inv.total_amount || 0);
+      const discAmount = Number(inv.discount_amount || 0);
+      totalDiscounts = round2(totalDiscounts + discAmount);
+
+      if (inv.status === 'pago') {
+        paidAmount = round2(paidAmount + netAmount);
+      } else if (inv.status === 'aguardando_pagamento') {
+        awaitingAmount = round2(awaitingAmount + netAmount);
       }
     }
-  } else if (filteredInvoices.length > 0 && statusFilter !== 'cancelado') {
-    for (const inv of filteredInvoices) {
-      const amount = Number(inv.total_amount || 0);
-      if (inv.status === 'pago') {
-        paidAmount += amount;
-      } else if (inv.status === 'aguardando_pagamento') {
-        awaitingAmount += amount;
+
+    for (const ord of filteredOrders) {
+      const paymentStatus = ord.payment_status || 'nao_faturado';
+      const amount = Number(ord.total_amount || 0);
+      if (paymentStatus === 'nao_faturado') {
+        unbilledAmount = round2(unbilledAmount + amount);
+      } else {
+        // Fallback only if a billed order has no corresponding invoice in filteredInvoices
+        const isCoveredByInvoice =
+          (ord.invoice_id && coveredInvoiceIds.has(ord.invoice_id)) ||
+          coveredOrderIds.has(ord.id);
+        if (!isCoveredByInvoice) {
+          if (paymentStatus === 'pago') {
+            paidAmount = round2(paidAmount + amount);
+          } else if (paymentStatus === 'aguardando_pagamento') {
+            awaitingAmount = round2(awaitingAmount + amount);
+          }
+        }
       }
     }
   }
@@ -312,11 +340,17 @@ export function filterBillingReportData(params: {
   const totalAmount =
     statusFilter === 'cancelado'
       ? cancelledAmount
-      : paidAmount + awaitingAmount + unbilledAmount;
+      : round2(paidAmount + awaitingAmount + unbilledAmount);
+  const grossAmount =
+    statusFilter === 'cancelado'
+      ? cancelledAmount
+      : round2(totalAmount + totalDiscounts);
 
   const summary: BillingReportSummary = {
     totalInvoices: filteredInvoices.length,
     totalOrders: filteredOrders.length,
+    grossAmount,
+    totalDiscounts,
     totalAmount,
     paidAmount,
     awaitingAmount,
@@ -413,12 +447,28 @@ export function downloadBillingReportPdf(data: FilteredBillingReportData): void 
     { text: SEP_LIGHT, size: 8.5 },
     { text: 'RESUMO FINANCEIRO', size: 9.5, bold: true },
     {
-      text: `Total Consolidado: ${formatCurrencyBRL(summary.totalAmount).padEnd(18, ' ')} | Faturas: ${String(
+      text: `Total Liquido:     ${formatCurrencyBRL(summary.totalAmount).padEnd(18, ' ')} | Faturas: ${String(
         summary.totalInvoices
       ).padEnd(5, ' ')} | Pedidos: ${summary.totalOrders}`,
       size: 9,
       bold: true,
     },
+    ...(summary.totalDiscounts > 0
+      ? [
+          {
+            text: `Total Bruto:       ${formatCurrencyBRL(summary.grossAmount).padEnd(
+              18,
+              ' '
+            )} | Total de Descontos: -${formatCurrencyBRL(summary.totalDiscounts)}`,
+            size: 8.5,
+          },
+        ]
+      : [
+          {
+            text: `Total de Descontos: ${formatCurrencyBRL(summary.totalDiscounts)}`,
+            size: 8.5,
+          },
+        ]),
     {
       text: `Pago:              ${formatCurrencyBRL(summary.paidAmount).padEnd(
         18,
@@ -461,6 +511,22 @@ export function downloadBillingReportPdf(data: FilteredBillingReportData): void 
           text: `${num} | ${dt} | ${due} | ${vName} | ${st} | ${val}`,
           size: 8,
         });
+        if (Number(inv.discount_percent || 0) > 0) {
+          const discPct = Number(inv.discount_percent || 0).toFixed(2);
+          const discAmt = toPlainAscii(formatCurrencyBRL(Number(inv.discount_amount || 0)));
+          const subAmt = toPlainAscii(
+            formatCurrencyBRL(
+              Number(inv.subtotal_amount ?? Number(inv.total_amount || 0) + Number(inv.discount_amount || 0))
+            )
+          );
+          const reasonPart = inv.discount_reason
+            ? ` | Motivo: ${truncateText(inv.discount_reason, 32)}`
+            : '';
+          lines.push({
+            text: `   Bruto: ${subAmt} | Desc.: ${discPct}% (-${discAmt})${reasonPart}`,
+            size: 7.5,
+          });
+        }
       }
     } else {
       lines.push({
@@ -480,6 +546,22 @@ export function downloadBillingReportPdf(data: FilteredBillingReportData): void 
           text: `${num} | ${dt} | ${due} | ${cnt} | ${st} | ${val}`,
           size: 8,
         });
+        if (Number(inv.discount_percent || 0) > 0) {
+          const discPct = Number(inv.discount_percent || 0).toFixed(2);
+          const discAmt = toPlainAscii(formatCurrencyBRL(Number(inv.discount_amount || 0)));
+          const subAmt = toPlainAscii(
+            formatCurrencyBRL(
+              Number(inv.subtotal_amount ?? Number(inv.total_amount || 0) + Number(inv.discount_amount || 0))
+            )
+          );
+          const reasonPart = inv.discount_reason
+            ? ` | Motivo: ${truncateText(inv.discount_reason, 32)}`
+            : '';
+          lines.push({
+            text: `   Bruto: ${subAmt} | Desc.: ${discPct}% (-${discAmt})${reasonPart}`,
+            size: 7.5,
+          });
+        }
       }
     }
     lines.push({ text: ' ', size: 6 });
@@ -671,7 +753,13 @@ export function buildBillingReportWhatsAppMessage(
     `• Paciente: ${patientDisplay}`,
     '',
     '*Resumo Financeiro:*',
-    `• Total Consolidado: *${formatCurrencyBRL(summary.totalAmount)}*`,
+    `• Total Líquido Consolidado: *${formatCurrencyBRL(summary.totalAmount)}*`,
+    ...(summary.totalDiscounts > 0
+      ? [
+          `• Total Bruto: ${formatCurrencyBRL(summary.grossAmount)}`,
+          `• Total de Descontos: -${formatCurrencyBRL(summary.totalDiscounts)}`,
+        ]
+      : []),
     `• Faturas: ${summary.totalInvoices} | Pedidos: ${summary.totalOrders}`,
     `• Pago: ${formatCurrencyBRL(summary.paidAmount)}`,
     `• Aguardando Pagamento: ${formatCurrencyBRL(summary.awaitingAmount)}`,
@@ -686,10 +774,18 @@ export function buildBillingReportWhatsAppMessage(
   if (invoices.length > 0) {
     parts.push('', `*Faturas (${invoices.length}):*`);
     for (const inv of invoices.slice(0, MAX_INVOICES)) {
+      const hasDiscount = Number(inv.discount_percent || 0) > 0;
+      const discountSuffix = hasDiscount
+        ? ` _(Bruto ${formatCurrencyBRL(
+            Number(inv.subtotal_amount ?? Number(inv.total_amount || 0) + Number(inv.discount_amount || 0))
+          )} • Desc. ${Number(inv.discount_percent)}% -${formatCurrencyBRL(
+            Number(inv.discount_amount || 0)
+          )}${inv.discount_reason ? ` — ${inv.discount_reason}` : ''})_`
+        : '';
       parts.push(
         `• ${inv.invoice_number} | ${formatDateBR(inv.created_at)} | ${getStatusLabel(
           inv.status
-        )} | ${formatCurrencyBRL(Number(inv.total_amount || 0))}`
+        )} | ${formatCurrencyBRL(Number(inv.total_amount || 0))}${discountSuffix}`
       );
     }
     if (invoices.length > MAX_INVOICES) {

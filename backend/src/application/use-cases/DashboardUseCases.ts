@@ -56,19 +56,43 @@ export class DashboardUseCases {
    * RN-01: Exclusive Admin Financial Dashboard & Simple Balance Sheet
    */
   public async getFinancialDashboard() {
-    const [orders, priceTables, exams] = await Promise.all([
+    const [orders, priceTables, exams, invoices] = await Promise.all([
       this.repo.listOrders(),
       this.repo.listPriceTables(),
       this.repo.listExams(),
+      this.repo.listInvoices(),
     ]);
 
-    const grossRevenue = orders.reduce((acc, o) => acc + Number(o.total_amount || 0), 0);
-    const completedRevenue = orders
-      .filter((o) => o.status === 'concluido')
-      .reduce((acc, o) => acc + Number(o.total_amount || 0), 0);
-    const receivableRevenue = grossRevenue - completedRevenue;
+    const round2 = (v: number) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+
+    const activeInvoices = invoices.filter((inv) => inv.status !== 'cancelado');
+    const billedGross = round2(
+      activeInvoices.reduce(
+        (acc, inv) => acc + Number(inv.subtotal_amount || inv.total_amount || 0),
+        0
+      )
+    );
+    const totalDiscounts = round2(
+      activeInvoices.reduce((acc, inv) => acc + Number(inv.discount_amount || 0), 0)
+    );
+    const unbilledOrdersTotal = round2(
+      orders
+        .filter((o) => !o.invoice_id || (o.payment_status || 'nao_faturado') === 'nao_faturado')
+        .reduce((acc, o) => acc + Number(o.total_amount || 0), 0)
+    );
+
+    // Gross revenue = subtotal_amount of non-cancelled invoices + unbilled orders
+    const grossRevenue = round2(billedGross + unbilledOrdersTotal);
+    const netRevenue = round2(grossRevenue - totalDiscounts);
+
+    const completedRevenue = round2(
+      orders
+        .filter((o) => o.status === 'concluido')
+        .reduce((acc, o) => acc + Number(o.total_amount || 0), 0)
+    );
+    const receivableRevenue = round2(Math.max(0, netRevenue - completedRevenue));
     const averageTicket =
-      orders.length > 0 ? Number((grossRevenue / orders.length).toFixed(2)) : 0;
+      orders.length > 0 ? round2(netRevenue / orders.length) : 0;
 
     // Revenue by Price Table (Vigência / Convênio)
     const byPriceTableMap: Record<
@@ -116,76 +140,94 @@ export class DashboardUseCases {
       }
     }
 
-    // Simple Balance Sheet (Balancete Operacional baseado nos pedidos reais do banco)
-    const reagentsAndKitsCost = Number((grossRevenue * 0.24).toFixed(2));
-    const logisticsAndTubesCost = Number((grossRevenue * 0.08).toFixed(2));
-    const qualityControlCost = Number((grossRevenue * 0.05).toFixed(2));
-    const totalOperationalCosts = Number(
-      (reagentsAndKitsCost + logisticsAndTubesCost + qualityControlCost).toFixed(2)
+    // Simple Balance Sheet (Balancete Operacional baseado nos pedidos e faturas reais do banco)
+    const reagentsAndKitsCost = round2(grossRevenue * 0.24);
+    const logisticsAndTubesCost = round2(grossRevenue * 0.08);
+    const qualityControlCost = round2(grossRevenue * 0.05);
+    const totalOperationalCosts = round2(
+      reagentsAndKitsCost + logisticsAndTubesCost + qualityControlCost + totalDiscounts
     );
-    const netOperatingResult = Number((grossRevenue - totalOperationalCosts).toFixed(2));
+    const netOperatingResult = round2(grossRevenue - totalOperationalCosts);
     const marginPercent =
-      grossRevenue > 0 ? Number(((netOperatingResult / grossRevenue) * 100).toFixed(1)) : 0;
+      netRevenue > 0 ? Number(((netOperatingResult / netRevenue) * 100).toFixed(1)) : 0;
 
     const partnerTableIds = new Set(
       priceTables.filter((pt) => Boolean(pt.partner_clinic)).map((pt) => pt.id)
     );
-    const partnerRevenue = Number(
+    const partnerRevenue = round2(
       orders
         .filter((o) => o.price_table_id && partnerTableIds.has(o.price_table_id))
         .reduce((s, o) => s + Number(o.total_amount || 0), 0)
-        .toFixed(2)
     );
-    const directRevenue = Number(
+    const directRevenue = round2(
       orders
         .filter((o) => !o.price_table_id || !partnerTableIds.has(o.price_table_id))
         .reduce((s, o) => s + Number(o.total_amount || 0), 0)
-        .toFixed(2)
     );
     const periodLabel = new Date().toLocaleDateString('pt-BR', {
       month: 'long',
       year: 'numeric',
     });
 
+    const balanceEntries: Array<{ category: string; type: 'credit' | 'debit'; amount: number }> = [
+      {
+        category: 'Receita de Exames — Convênios e Clínicas Parceiras',
+        type: 'credit',
+        amount: partnerRevenue,
+      },
+      {
+        category: 'Receita de Exames — Tabela Particular Padrão',
+        type: 'credit',
+        amount: directRevenue,
+      },
+    ];
+
+    if (totalDiscounts > 0) {
+      balanceEntries.push({
+        category: 'Descontos Concedidos em Faturamento',
+        type: 'debit',
+        amount: totalDiscounts,
+      });
+    }
+
+    balanceEntries.push(
+      {
+        category: 'Insumos, Reagentes Hematológicos e Bioquímicos',
+        type: 'debit',
+        amount: reagentsAndKitsCost,
+      },
+      {
+        category: 'Tubos de Coleta, Etiquetas e Logística Motoboy',
+        type: 'debit',
+        amount: logisticsAndTubesCost,
+      },
+      {
+        category: 'Controle de Qualidade Interno/Externo',
+        type: 'debit',
+        amount: qualityControlCost,
+      }
+    );
+
     return {
+      gross_revenue: grossRevenue,
+      total_discounts: totalDiscounts,
+      net_revenue: netRevenue,
       indicators: {
-        gross_revenue: Number(grossRevenue.toFixed(2)),
-        completed_revenue: Number(completedRevenue.toFixed(2)),
-        receivable_revenue: Number(receivableRevenue.toFixed(2)),
+        gross_revenue: grossRevenue,
+        total_discounts: totalDiscounts,
+        net_revenue: netRevenue,
+        completed_revenue: completedRevenue,
+        receivable_revenue: receivableRevenue,
         average_ticket: averageTicket,
         total_orders: orders.length,
         active_price_tables: priceTables.filter((pt) => pt.is_active).length,
       },
       balance_sheet: {
         period: periodLabel,
-        entries: [
-          {
-            category: 'Receita de Exames — Convênios e Clínicas Parceiras',
-            type: 'credit',
-            amount: partnerRevenue,
-          },
-          {
-            category: 'Receita de Exames — Tabela Particular Padrão',
-            type: 'credit',
-            amount: directRevenue,
-          },
-          {
-            category: 'Insumos, Reagentes Hematológicos e Bioquímicos',
-            type: 'debit',
-            amount: reagentsAndKitsCost,
-          },
-          {
-            category: 'Tubos de Coleta, Etiquetas e Logística Motoboy',
-            type: 'debit',
-            amount: logisticsAndTubesCost,
-          },
-          {
-            category: 'Controle de Qualidade Interno/Externo',
-            type: 'debit',
-            amount: qualityControlCost,
-          },
-        ],
-        total_credits: Number(grossRevenue.toFixed(2)),
+        entries: balanceEntries,
+        total_credits: grossRevenue,
+        total_discounts: totalDiscounts,
+        net_revenue: netRevenue,
         total_debits: totalOperationalCosts,
         net_balance: netOperatingResult,
         operating_margin_percent: marginPercent,

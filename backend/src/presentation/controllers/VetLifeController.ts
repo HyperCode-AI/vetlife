@@ -5,10 +5,11 @@ import { ExamUseCases } from '../../application/use-cases/ExamUseCases';
 import { OrderAndRoutineUseCases } from '../../application/use-cases/OrderAndRoutineUseCases';
 import { PriceTableUseCases } from '../../application/use-cases/PriceTableUseCases';
 import { PublicAndPortalUseCases } from '../../application/use-cases/PublicAndPortalUseCases';
+import { QuoteUseCases } from '../../application/use-cases/QuoteUseCases';
 import { ReferenceAndTemplateUseCases } from '../../application/use-cases/ReferenceAndTemplateUseCases';
 import { SignatureUseCases } from '../../application/use-cases/SignatureUseCases';
 import { IVetLifeRepository } from '../../domain/repositories/IVetLifeRepository';
-import { ForbiddenError } from '../../domain/errors/AppError';
+import { ForbiddenError, ValidationError } from '../../domain/errors/AppError';
 import {
   buildBillingReportPdfBuffer,
   buildOrderPdfBuffer,
@@ -37,6 +38,7 @@ export class VetLifeController {
   private readonly publicUseCases: PublicAndPortalUseCases;
   private readonly dashboardUseCases: DashboardUseCases;
   private readonly signatureUseCases: SignatureUseCases;
+  private readonly quoteUseCases: QuoteUseCases;
 
   constructor(private readonly repo: IVetLifeRepository) {
     this.authUseCases = new AuthUseCases(repo);
@@ -47,6 +49,7 @@ export class VetLifeController {
     this.publicUseCases = new PublicAndPortalUseCases(repo);
     this.dashboardUseCases = new DashboardUseCases(repo);
     this.signatureUseCases = new SignatureUseCases(repo);
+    this.quoteUseCases = new QuoteUseCases(repo);
   }
 
   // ===========================================================================
@@ -1501,6 +1504,23 @@ export class VetLifeController {
       let boletoUrl: string | null = b.boleto_pdf_url ? String(b.boleto_pdf_url) : null;
       const boletoFilename = b.boleto_filename ? String(b.boleto_filename) : '';
 
+      const rawDiscount = b.discount_percent ?? b.discountPercent;
+      let discountPercent = 0;
+      if (rawDiscount !== undefined && rawDiscount !== null && rawDiscount !== '') {
+        const parsedDiscount = Number(rawDiscount);
+        if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0 || parsedDiscount > 100) {
+          throw new ValidationError(
+            'Percentual de desconto inválido. Informe um valor numérico entre 0 e 100.'
+          );
+        }
+        discountPercent = Math.round((parsedDiscount + Number.EPSILON) * 100) / 100;
+      }
+
+      const discountReason = String(b.discount_reason ?? b.discountReason ?? '').trim();
+      const markAsCourtesyPaid = Boolean(
+        b.mark_as_courtesy_paid ?? b.markAsCourtesyPaid ?? false
+      );
+
       let created = await this.repo.createInvoice({
         vet_id: String(b.vet_id),
         order_ids: orderIds,
@@ -1508,9 +1528,13 @@ export class VetLifeController {
         period_start: b.period_start ? String(b.period_start) : null,
         period_end: b.period_end ? String(b.period_end) : null,
         due_date: b.due_date ? String(b.due_date) : null,
+        discount_percent: discountPercent,
+        discount_reason: discountReason,
+        mark_as_courtesy_paid: markAsCourtesyPaid,
         boleto_filename: boletoFilename,
         boleto_pdf_url: boletoUrl,
         notes: b.notes ? String(b.notes) : '',
+        created_by: req.authUser?.sub || null,
       });
 
       if (b.boleto_pdf_base64 && typeof b.boleto_pdf_base64 === 'string') {
@@ -1731,10 +1755,19 @@ export class VetLifeController {
             .filter((i) => i.status === 'aguardando_pagamento')
             .reduce((acc, i) => acc + Number(i.total_amount || 0), 0);
 
+      const totalDiscounts = invoices
+        .filter((i) => i.status !== 'cancelado')
+        .reduce((acc, i) => acc + Number(i.discount_amount || 0), 0);
+
       const totalAmount =
         statusFilter === 'cancelado'
           ? cancelledAmount
           : paidAmount + pendingPaymentAmount + unbilledAmount;
+
+      const grossAmount =
+        statusFilter === 'cancelado'
+          ? cancelledAmount
+          : totalAmount + totalDiscounts;
 
       // 6. Resolver rótulos legíveis para veterinário e paciente
       let vetLabel = 'Todos os veterinarios';
@@ -1771,6 +1804,8 @@ export class VetLifeController {
           invoices_count: invoices.length,
           orders_count: orders.length,
           total_amount: totalAmount,
+          gross_amount: Number(grossAmount.toFixed(2)),
+          total_discounts: Number(totalDiscounts.toFixed(2)),
           paid_amount: paidAmount,
           pending_payment_amount: pendingPaymentAmount,
           unbilled_amount: unbilledAmount,
@@ -1890,6 +1925,139 @@ export class VetLifeController {
         success: true,
         deleted: true,
         data: { deleted: true, id: req.params.id },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // ===========================================================================
+  // QUOTES / ORÇAMENTOS (Exclusivo Admin)
+  // ===========================================================================
+  public listQuotes = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const quotes = await this.quoteUseCases.listQuotes({
+        status: req.query.status ? String(req.query.status) : undefined,
+        vet_id: req.query.vet_id ? String(req.query.vet_id) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+      });
+      res.json({ success: true, data: quotes });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public getQuoteById = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const quote = await this.quoteUseCases.getQuoteById(req.params.id);
+      res.json({ success: true, data: quote });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public createQuote = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const b = req.body || {};
+      const rawItems = Array.isArray(b.items) ? b.items : [];
+      const items = rawItems.map((it: any) => ({
+        exam_id: String(it?.exam_id ?? it?.examId ?? '').trim(),
+        quantity: it?.quantity !== undefined ? Number(it.quantity) : 1,
+      }));
+
+      const created = await this.quoteUseCases.createQuote(
+        {
+          vet_id: b.vet_id ?? b.vetId ?? null,
+          price_table_id: b.price_table_id ?? b.priceTableId ?? null,
+          client_name: b.client_name ?? b.clientName,
+          clinic_name: b.clinic_name ?? b.clinicName,
+          phone: b.phone,
+          email: b.email,
+          patient_name: b.patient_name ?? b.patientName,
+          species: b.species,
+          valid_until: b.valid_until ?? b.validUntil ?? null,
+          validity_days:
+            b.validity_days !== undefined || b.validityDays !== undefined
+              ? Number(b.validity_days ?? b.validityDays)
+              : undefined,
+          notes: b.notes,
+          status: b.status,
+          items,
+        },
+        req.authUser?.sub || null
+      );
+
+      res.status(201).json({ success: true, data: created });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public updateQuote = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const b = req.body || {};
+      const updated = await this.quoteUseCases.updateQuote(req.params.id, {
+        ...(b.status !== undefined ? { status: b.status } : {}),
+        ...(b.notes !== undefined ? { notes: String(b.notes) } : {}),
+        ...(b.valid_until !== undefined || b.validUntil !== undefined
+          ? { valid_until: b.valid_until ?? b.validUntil }
+          : {}),
+        ...(b.converted_order_id !== undefined || b.convertedOrderId !== undefined
+          ? { converted_order_id: b.converted_order_id ?? b.convertedOrderId }
+          : {}),
+      });
+      res.json({ success: true, data: updated });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public deleteQuote = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      await this.quoteUseCases.deleteQuote(req.params.id);
+      res.json({
+        success: true,
+        deleted: true,
+        data: { deleted: true, id: req.params.id },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public generateQuotePdf = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const origin = `${req.protocol}://${req.get('host') || 'vetlifelab.com.br'}`;
+      const result = await this.quoteUseCases.generateQuotePdf(req.params.id, origin);
+      res.json({
+        success: true,
+        pdf_url: result.pdf_url,
+        quote: result.quote,
+        data: result,
       });
     } catch (err) {
       next(err);

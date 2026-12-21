@@ -451,5 +451,45 @@ export function createApiV1Router(): Router {
     controller.publishBillingReportPdf
   );
 
+  // ===========================================================================
+  // 8. Quotes / Orçamentos (Exclusivo Admin — bloqueia biomedical e vet com 403)
+  // ===========================================================================
+  router.get(
+    '/quotes',
+    authenticate,
+    requireRole('admin'),
+    controller.listQuotes
+  );
+  router.get(
+    '/quotes/:id',
+    authenticate,
+    requireRole('admin'),
+    controller.getQuoteById
+  );
+  router.post(
+    '/quotes',
+    authenticate,
+    requireRole('admin'),
+    controller.createQuote
+  );
+  router.patch(
+    '/quotes/:id',
+    authenticate,
+    requireRole('admin'),
+    controller.updateQuote
+  );
+  router.delete(
+    '/quotes/:id',
+    authenticate,
+    requireRole('admin'),
+    controller.deleteQuote
+  );
+  router.post(
+    '/quotes/:id/pdf',
+    authenticate,
+    requireRole('admin'),
+    controller.generateQuotePdf
+  );
+
   return router;
 }

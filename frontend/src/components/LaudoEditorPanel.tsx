@@ -121,6 +121,18 @@ const METHOD_SUGGESTIONS = [
 
 const METADATA_FIELD_KEYS = new Set(['material', 'amostra', 'metodo', 'metodologia']);
 
+const HEMOGRAMA_OBS_FIELD_KEYS = new Set([
+  'observacao_eritrograma',
+  'observacoes_eritrograma',
+  'obs_eritrograma',
+  'observacao_plaquetas',
+  'observacoes_plaquetas',
+  'obs_plaquetas',
+  'observacao_leucograma',
+  'observacoes_leucograma',
+  'obs_leucograma',
+]);
+
 function normalizeKey(k: string): string {
   return String(k || '')
     .normalize('NFD')
@@ -171,14 +183,170 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
     exams.find((e) => e.id === currentResultItem?.exam_id) || currentResultItem?.exam;
 
   const dynamicFieldsToRender: ExamInputField[] = useMemo(() => {
-    const raw =
+    let raw =
       (currentExamMeta?.input_fields && currentExamMeta.input_fields.length > 0
         ? currentExamMeta.input_fields
         : currentResultItem?.input_fields && currentResultItem.input_fields.length > 0
           ? currentResultItem.input_fields
           : currentResultItem?.exam?.input_fields) || [];
-    return [...raw].sort((a, b) => (a.display_order ?? 999) - (b.display_order ?? 999));
-  }, [currentExamMeta, currentResultItem]);
+
+    // Variant code fallback (e.g. 000VP -> 000): inherit base exam input_fields if variant has none or only a generic placeholder field
+    const isGenericSinglePlaceholder =
+      raw.length === 1 &&
+      ['resultado', 'resultado_principal', 'observacoes', 'valor'].includes(
+        normalizeKey(raw[0].field_name)
+      );
+    if (raw.length === 0 || isGenericSinglePlaceholder) {
+      const codeStr = String(
+        currentResultItem?.exam_code || currentExamMeta?.code || ''
+      )
+        .trim()
+        .toUpperCase();
+      const variantMatch = codeStr.match(/^(\d{1,3})[A-Z]{1,6}$/);
+      if (variantMatch) {
+        const baseCode = variantMatch[1].padStart(3, '0');
+        const baseExam = exams.find(
+          (e) =>
+            e.id !== currentExamMeta?.id &&
+            String(e.code || '').trim().toUpperCase() === baseCode &&
+            Array.isArray(e.input_fields) &&
+            e.input_fields.length > 0
+        );
+        if (baseExam?.input_fields) {
+          raw = baseExam.input_fields;
+        }
+      }
+    }
+
+    const sorted = [...raw].sort((a, b) => (a.display_order ?? 999) - (b.display_order ?? 999));
+
+    // Ensure 2-line observation fields exist under Eritrograma, Plaquetas, and Leucograma
+    // even for exams already persisted in DB before the template update.
+    const existingNormKeys = new Set(sorted.map((f) => normalizeKey(f.field_name)));
+    const hasEritroField = sorted.some((f) =>
+      ['eritrocitos', 'hemacias', 'hemoglobina', 'hematocrito', 'chcm'].includes(
+        normalizeKey(f.field_name)
+      )
+    );
+    const hasPlaquetasField = sorted.some((f) =>
+      ['plaquetas', 'plaqueta', 'contagem_de_plaquetas'].includes(normalizeKey(f.field_name))
+    );
+    const hasLeucoField = sorted.some((f) =>
+      ['leucocitos_totais', 'leucocitos', 'segmentados_rel', 'segmentados_pct', 'basofilos_abs'].includes(
+        normalizeKey(f.field_name)
+      )
+    );
+
+    const insertAfterLastMatching = (
+      list: ExamInputField[],
+      matchKeys: string[],
+      obsField: ExamInputField
+    ) => {
+      let lastIdx = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (matchKeys.includes(normalizeKey(list[i].field_name))) {
+          lastIdx = i;
+        }
+      }
+      if (lastIdx !== -1) {
+        list.splice(lastIdx + 1, 0, obsField);
+      }
+    };
+
+    const targetExamId = currentExamMeta?.id || currentResultItem?.exam_id || '';
+
+    if (
+      hasEritroField &&
+      !existingNormKeys.has('observacao_eritrograma') &&
+      !existingNormKeys.has('observacoes_eritrograma') &&
+      !existingNormKeys.has('obs_eritrograma')
+    ) {
+      insertAfterLastMatching(
+        sorted,
+        ['eritrocitos', 'hemacias', 'hemoglobina', 'hematocrito', 'vcm', 'hcm', 'chcm', 'rdw'],
+        {
+          id: `virtual-obs-eritro-${targetExamId}`,
+          exam_id: targetExamId,
+          field_name: 'observacao_eritrograma',
+          field_label: 'Observação Eritrograma',
+          field_type: 'textarea',
+          unit: '',
+          options: [],
+          is_required: false,
+          display_order: 990,
+        }
+      );
+    }
+
+    if (
+      hasPlaquetasField &&
+      !existingNormKeys.has('observacao_plaquetas') &&
+      !existingNormKeys.has('observacoes_plaquetas') &&
+      !existingNormKeys.has('obs_plaquetas')
+    ) {
+      insertAfterLastMatching(
+        sorted,
+        ['plaquetas', 'plaqueta', 'contagem_de_plaquetas'],
+        {
+          id: `virtual-obs-plaq-${targetExamId}`,
+          exam_id: targetExamId,
+          field_name: 'observacao_plaquetas',
+          field_label: 'Observação Plaquetas',
+          field_type: 'textarea',
+          unit: '',
+          options: [],
+          is_required: false,
+          display_order: 991,
+        }
+      );
+    }
+
+    if (
+      hasLeucoField &&
+      !existingNormKeys.has('observacao_leucograma') &&
+      !existingNormKeys.has('observacoes_leucograma') &&
+      !existingNormKeys.has('obs_leucograma')
+    ) {
+      insertAfterLastMatching(
+        sorted,
+        [
+          'leucocitos_totais',
+          'leucocitos',
+          'bastonetes_rel',
+          'bastonetes_pct',
+          'bastonetes_abs',
+          'segmentados_rel',
+          'segmentados_pct',
+          'segmentados_abs',
+          'linfocitos_rel',
+          'linfocitos_pct',
+          'linfocitos_abs',
+          'monocitos_rel',
+          'monocitos_pct',
+          'monocitos_abs',
+          'eosinofilos_rel',
+          'eosinofilos_pct',
+          'eosinofilos_abs',
+          'basofilos_rel',
+          'basofilos_pct',
+          'basofilos_abs',
+        ],
+        {
+          id: `virtual-obs-leuco-${targetExamId}`,
+          exam_id: targetExamId,
+          field_name: 'observacao_leucograma',
+          field_label: 'Observação Leucograma',
+          field_type: 'textarea',
+          unit: '',
+          options: [],
+          is_required: false,
+          display_order: 992,
+        }
+      );
+    }
+
+    return sorted;
+  }, [currentExamMeta, currentResultItem, exams]);
 
   const examCode = currentResultItem?.exam_code || currentExamMeta?.code || 'EXAME';
   const examName = currentResultItem?.exam_name || currentExamMeta?.name || 'Exame';
@@ -619,7 +787,10 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
                 )
                 .map((fld) => {
                 const val = dynamicValues[fld.field_name] ?? '';
-                const isWideField = fld.field_type === 'text' || fld.field_type === 'textarea';
+                const isHemoObsField = HEMOGRAMA_OBS_FIELD_KEYS.has(normalizeKey(fld.field_name));
+                const effectiveFieldType = isHemoObsField ? 'textarea' : fld.field_type;
+                const isWideField =
+                  effectiveFieldType === 'text' || effectiveFieldType === 'textarea';
                 const rawSideRef =
                   effectiveRefRaw || currentResultItem?.matched_references?.length
                     ? resolveSideBySideReference(
@@ -655,7 +826,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
                       {fld.is_required && <span className="text-[#0071e3] ml-0.5">*</span>}
                     </label>
 
-                    {fld.field_type === 'select' ? (
+                    {effectiveFieldType === 'select' ? (
                       <select
                         value={val}
                         onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
@@ -668,7 +839,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
                           </option>
                         ))}
                       </select>
-                    ) : fld.field_type === 'number' ? (
+                    ) : effectiveFieldType === 'number' ? (
                       <input
                         type="text"
                         inputMode="decimal"
@@ -677,12 +848,16 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
                         placeholder={fld.unit ? `Ex: ${fld.unit}` : 'Valor'}
                         className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none font-mono text-[13px] font-semibold text-[#1d1d1f] transition"
                       />
-                    ) : fld.field_type === 'textarea' ? (
+                    ) : effectiveFieldType === 'textarea' ? (
                       <textarea
-                        rows={3}
+                        rows={isHemoObsField ? 2 : 3}
                         value={val}
                         onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
-                        placeholder="Descreva os achados laboratoriais..."
+                        placeholder={
+                          isHemoObsField
+                            ? 'Observações (até 2 linhas — Enter para nova linha)...'
+                            : 'Descreva os achados laboratoriais...'
+                        }
                         className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
                       />
                     ) : (
