@@ -1,9 +1,11 @@
 import zlib from 'zlib';
 import { Invoice, Order, Quote, ReportTemplate, SampleLabel, Signature } from '../domain/entities';
 import {
+  buildDualCultureSections,
   buildHemogramaAndExtraSections,
   decodeHtmlEntities,
   expandInlineReferenceSegments,
+  isDualCultureExam,
   isHemogramaStructuredExam,
   isMaterialOrMethodKey,
   resolveExamReportMaterialAndMethod,
@@ -1422,6 +1424,72 @@ export function buildOrderPdfBuffer(
       }
 
       y -= 10;
+    } else if (isDualCultureExam(res.exam, rawDynamic)) {
+      const cultureSections = buildDualCultureSections(fields, rawDynamic);
+      const culC1W = Math.round(CONTENT_W * 0.38);
+      const culC2W = CONTENT_W - culC1W;
+      const SECTION_BG_FILL = '0.902 0.957 0.957 rg';
+
+      const drawCultureTableHeader = () => {
+        const rowH = 18;
+        drawRectFill(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_FILL);
+        drawRectStroke(M_LEFT, y - rowH, CONTENT_W, rowH, TEAL_STROKE, 0.5);
+        const textY = y - 12.2;
+        drawText('PARÂMETRO ANALISADO', M_LEFT + 6, textY, 7.6, true, WHITE_FILL);
+        drawText('RESULTADO', M_LEFT + culC1W + 6, textY, 7.6, true, WHITE_FILL);
+        y -= rowH;
+      };
+
+      for (const sec of cultureSections) {
+        const secH = 17;
+        ensureSpace(secH + 38);
+        const secBottom = y - secH;
+        drawRectFill(M_LEFT, secBottom, CONTENT_W, secH, SECTION_BG_FILL);
+        drawRectStroke(M_LEFT, secBottom, CONTENT_W, secH, BORDER_STROKE, 0.45);
+        drawText(sec.title, M_LEFT + 6, y - 11.5, 7.6, true, NAVY_FILL);
+        y = secBottom;
+
+        drawCultureTableHeader();
+
+        sec.rows.forEach((row, rIdx) => {
+          const labelLines = wrapHelveticaText(row.label, culC1W - 12, 7.8, true);
+          const valLines = wrapHelveticaText(row.valueText, culC2W - 12, 8.0, false);
+          const maxLines = Math.max(labelLines.length, valLines.length);
+          const lineStep = 10.6;
+          const rowH = Math.max(20, maxLines * lineStep + 9);
+
+          if (ensureSpace(rowH)) {
+            drawCultureTableHeader();
+          }
+
+          const rowBottom = y - rowH;
+          drawRectFill(
+            M_LEFT,
+            rowBottom,
+            CONTENT_W,
+            rowH,
+            rIdx % 2 === 1 ? ZEBRA_FILL : WHITE_FILL
+          );
+          drawRectStroke(M_LEFT, rowBottom, CONTENT_W, rowH, BORDER_STROKE, 0.45);
+          drawLine(M_LEFT + culC1W, rowBottom, M_LEFT + culC1W, y, BORDER_STROKE, 0.4);
+
+          let ly = y - 12;
+          for (const l of labelLines) {
+            drawText(l, M_LEFT + 6, ly, 7.8, true, TEXT_DARK);
+            ly -= lineStep;
+          }
+
+          let vy = y - 12;
+          for (const v of valLines) {
+            drawText(v, M_LEFT + culC1W + 6, vy, 8.0, false, TEXT_DARK);
+            vy -= lineStep;
+          }
+
+          y = rowBottom;
+        });
+
+        y -= 10;
+      }
     } else {
       ensureSpace(38);
       drawTableHeader(patientSpecies);

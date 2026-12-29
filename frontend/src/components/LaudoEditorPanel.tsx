@@ -28,9 +28,11 @@ import {
 import {
   buildReferenceSnapshotFromRefs,
   buildStructuredResultHtml,
+  classifyAerobiosAnaerobiosField,
   decodeHtmlEntities,
   formatAgeLabel,
   formatBrInteger,
+  isDescriptiveReferenceField,
   isHemogramaExam,
   parseBrNumber,
   renderReportHtmlWithDynamicTags,
@@ -777,128 +779,181 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
             </div>
           </div>
 
-          {dynamicFieldsToRender.length > 0 && (
-            <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {dynamicFieldsToRender
-                .filter(
-                  (fld) =>
-                    !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_name)) &&
-                    !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_label || ''))
-                )
-                .map((fld) => {
-                const val = dynamicValues[fld.field_name] ?? '';
-                const isHemoObsField = HEMOGRAMA_OBS_FIELD_KEYS.has(normalizeKey(fld.field_name));
-                const effectiveFieldType = isHemoObsField ? 'textarea' : fld.field_type;
-                const isWideField =
-                  effectiveFieldType === 'text' || effectiveFieldType === 'textarea';
-                const rawSideRef =
-                  effectiveRefRaw || currentResultItem?.matched_references?.length
-                    ? resolveSideBySideReference(
-                        fld.field_name,
-                        fld.field_label || fld.field_name,
-                        effectiveRefRaw,
-                        currentResultItem?.matched_references
-                      )
-                    : '';
-                const conciseRefHint =
-                  rawSideRef &&
-                  rawSideRef !== '—' &&
-                  !rawSideRef.includes('|') &&
-                  rawSideRef.length <= 72
-                    ? rawSideRef
-                    : '';
+          {dynamicFieldsToRender.length > 0 && (() => {
+            const visibleFields = dynamicFieldsToRender.filter(
+              (fld) =>
+                !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_name)) &&
+                !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_label || ''))
+            );
+            const nonDescriptiveCount = visibleFields.filter(
+              (fld) => !isDescriptiveReferenceField(fld.field_name, fld.field_label || fld.field_name)
+            ).length;
+            const isMultiParameterPanel = nonDescriptiveCount > 1;
 
-                return (
-                  <div
-                    key={fld.id || fld.field_name}
-                    className={`min-w-0 ${
-                      isWideField ? 'col-span-1 xs:col-span-2 sm:col-span-3' : ''
-                    }`}
+            const renderFieldCard = (fld: (typeof visibleFields)[number]) => {
+              const val = dynamicValues[fld.field_name] ?? '';
+              const isHemoObsField = HEMOGRAMA_OBS_FIELD_KEYS.has(normalizeKey(fld.field_name));
+              const effectiveFieldType = isHemoObsField ? 'textarea' : fld.field_type;
+              const isWideField =
+                effectiveFieldType === 'text' || effectiveFieldType === 'textarea';
+              const rawSideRef =
+                effectiveRefRaw || currentResultItem?.matched_references?.length
+                  ? resolveSideBySideReference(
+                      fld.field_name,
+                      fld.field_label || fld.field_name,
+                      effectiveRefRaw,
+                      currentResultItem?.matched_references,
+                      isMultiParameterPanel
+                    )
+                  : '';
+              const conciseRefHint =
+                rawSideRef &&
+                rawSideRef !== '—' &&
+                !rawSideRef.includes('|') &&
+                rawSideRef.length <= 72
+                  ? rawSideRef
+                  : '';
+
+              return (
+                <div
+                  key={fld.id || fld.field_name}
+                  className={`min-w-0 ${
+                    isWideField ? 'col-span-1 xs:col-span-2 sm:col-span-3' : ''
+                  }`}
+                >
+                  <label
+                    className="block text-[11px] font-semibold text-[#5b6675] mb-1 truncate"
+                    title={fld.field_label || fld.field_name}
                   >
-                    <label
-                      className="block text-[11px] font-semibold text-[#5b6675] mb-1 truncate"
-                      title={fld.field_label || fld.field_name}
-                    >
-                      {fld.field_label || fld.field_name}{' '}
-                      {fld.unit && (
-                        <span className="text-[#1d1d1f] font-mono font-normal">({fld.unit})</span>
-                      )}
-                      {fld.is_required && <span className="text-[#0071e3] ml-0.5">*</span>}
-                    </label>
+                    {fld.field_label || fld.field_name}{' '}
+                    {fld.unit && (
+                      <span className="text-[#1d1d1f] font-mono font-normal">({fld.unit})</span>
+                    )}
+                    {fld.is_required && <span className="text-[#0071e3] ml-0.5">*</span>}
+                  </label>
 
-                    {effectiveFieldType === 'select' ? (
-                      <select
-                        value={val}
-                        onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
-                        className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[12px] text-[#1d1d1f] transition"
-                      >
-                        <option value="">Selecione...</option>
-                        {(fld.options || []).map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
-                          </option>
-                        ))}
-                      </select>
-                    ) : effectiveFieldType === 'number' ? (
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={val}
-                        onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
-                        placeholder={fld.unit ? `Ex: ${fld.unit}` : 'Valor'}
-                        className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none font-mono text-[13px] font-semibold text-[#1d1d1f] transition"
-                      />
-                    ) : effectiveFieldType === 'textarea' ? (
-                      <textarea
-                        rows={isHemoObsField ? 2 : 3}
-                        value={val}
-                        onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
-                        placeholder={
-                          isHemoObsField
-                            ? 'Observações (até 2 linhas — Enter para nova linha)...'
-                            : 'Descreva os achados laboratoriais...'
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
-                      />
-                    ) : (
-                      <input
-                        type="text"
-                        value={val}
-                        onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
-                        placeholder="Descreva o achado laboratorial..."
-                        className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
-                      />
-                    )}
-                    {(() => {
-                      if (!isHemograma) return null;
-                      const nk = normalizeKey(fld.field_name);
-                      const isDiffPct = HEMOGRAMA_DIFF_PAIRS.some((p) => p.pctKeys.includes(nk));
-                      if (!isDiffPct) return null;
-                      const totalKey = Object.keys(dynamicValues || {}).find((k) =>
-                        LEUCO_TOTAL_KEYS.includes(normalizeKey(k))
-                      );
-                      const totalNum = totalKey ? parseBrNumber(dynamicValues[totalKey]) : null;
-                      const pctNum = parseBrNumber(val);
-                      if (totalNum === null || pctNum === null) return null;
-                      return (
-                        <p className="mt-0.5 text-[10px] font-mono font-semibold text-[#118a8a]">
-                          Absoluto: {formatBrInteger((totalNum * pctNum) / 100)} /mm³
-                        </p>
-                      );
-                    })()}
-                    {conciseRefHint && (
-                      <p
-                        className="mt-1 text-[10px] text-[#707070] truncate"
-                        title={`Referência: ${conciseRefHint}`}
-                      >
-                        Ref: {conciseRefHint}
+                  {effectiveFieldType === 'select' ? (
+                    <select
+                      value={val}
+                      onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
+                      className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[12px] text-[#1d1d1f] transition"
+                    >
+                      <option value="">Selecione...</option>
+                      {(fld.options || []).map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : effectiveFieldType === 'number' ? (
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={val}
+                      onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
+                      placeholder={fld.unit ? `Ex: ${fld.unit}` : 'Valor'}
+                      className="w-full h-9 px-2.5 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none font-mono text-[13px] font-semibold text-[#1d1d1f] transition"
+                    />
+                  ) : effectiveFieldType === 'textarea' ? (
+                    <textarea
+                      rows={isHemoObsField ? 2 : 3}
+                      value={val}
+                      onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
+                      placeholder={
+                        isHemoObsField
+                          ? 'Observações (até 2 linhas — Enter para nova linha)...'
+                          : 'Descreva os achados laboratoriais...'
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] resize-y transition"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      value={val}
+                      onChange={(e) => handleFieldChange(fld.field_name, e.target.value)}
+                      placeholder="Descreva o achado laboratorial..."
+                      className="w-full h-9 px-3 rounded-xl bg-[#f5f5f7] border border-transparent focus:border-[#0071e3]/40 focus:bg-white outline-none text-[13px] text-[#1d1d1f] transition"
+                    />
+                  )}
+                  {(() => {
+                    if (!isHemograma) return null;
+                    const nk = normalizeKey(fld.field_name);
+                    const isDiffPct = HEMOGRAMA_DIFF_PAIRS.some((p) => p.pctKeys.includes(nk));
+                    if (!isDiffPct) return null;
+                    const totalKey = Object.keys(dynamicValues || {}).find((k) =>
+                      LEUCO_TOTAL_KEYS.includes(normalizeKey(k))
+                    );
+                    const totalNum = totalKey ? parseBrNumber(dynamicValues[totalKey]) : null;
+                    const pctNum = parseBrNumber(val);
+                    if (totalNum === null || pctNum === null) return null;
+                    return (
+                      <p className="mt-0.5 text-[10px] font-mono font-semibold text-[#118a8a]">
+                        Absoluto: {formatBrInteger((totalNum * pctNum) / 100)} /mm³
                       </p>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                    );
+                  })()}
+                  {conciseRefHint && (
+                    <p
+                      className="mt-1 text-[10px] text-[#707070] truncate"
+                      title={`Referência: ${conciseRefHint}`}
+                    >
+                      Ref: {conciseRefHint}
+                    </p>
+                  )}
+                </div>
+              );
+            };
+
+            const aerobiosFields = visibleFields.filter(
+              (f) => classifyAerobiosAnaerobiosField(f.field_name, f.field_label) === 'aerobios'
+            );
+            const anaerobiosFields = visibleFields.filter(
+              (f) => classifyAerobiosAnaerobiosField(f.field_name, f.field_label) === 'anaerobios'
+            );
+            const generalFields = visibleFields.filter(
+              (f) => classifyAerobiosAnaerobiosField(f.field_name, f.field_label) === 'general'
+            );
+            const hasSplitCultureSections =
+              aerobiosFields.length > 0 || anaerobiosFields.length > 0;
+
+            if (hasSplitCultureSections) {
+              return (
+                <div className="space-y-3">
+                  {aerobiosFields.length > 0 && (
+                    <div className="rounded-xl border border-[#118a8a]/25 bg-[#f4fbfb] p-3 space-y-2.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#118a8a]">
+                        Cultura de Aeróbios
+                      </div>
+                      <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        {aerobiosFields.map(renderFieldCard)}
+                      </div>
+                    </div>
+                  )}
+                  {anaerobiosFields.length > 0 && (
+                    <div className="rounded-xl border border-[#0b2240]/20 bg-[#f6f8fc] p-3 space-y-2.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#0b2240]">
+                        Cultura de Anaeróbios
+                      </div>
+                      <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        {anaerobiosFields.map(renderFieldCard)}
+                      </div>
+                    </div>
+                  )}
+                  {generalFields.length > 0 && (
+                    <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {generalFields.map(renderFieldCard)}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 gap-2.5">
+                {visibleFields.map(renderFieldCard)}
+              </div>
+            );
+          })()}
 
           {/* Campos dinâmicos adicionais já adicionados */}
           {extraDynamicKeys.length > 0 && (

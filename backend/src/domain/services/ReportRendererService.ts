@@ -229,7 +229,7 @@ export const PARAMETER_ALIAS_GROUPS: string[][] = [
   ['eosinofilos', 'eosinofilo'],
   ['basofilos', 'basofilo'],
   ['proteinas plasmaticas', 'proteina plasmatica', 'proteinas plasmaticas totais', 'ppt', 'pt plasmatica'],
-  ['proteinas totais', 'proteina total', 'proteinas sericas', 'pt'],
+  ['proteinas totais', 'proteina total', 'proteina total serica', 'proteinas sericas', 'pt'],
   ['alt', 'tgp', 'alt tgp', 'alanina aminotransferase'],
   ['ast', 'tgo', 'ast tgo', 'aspartato aminotransferase'],
   ['fosfatase alcalina', 'fa', 'fal', 'alp'],
@@ -238,7 +238,7 @@ export const PARAMETER_ALIAS_GROUPS: string[][] = [
   ['ureia', 'ureia serica', 'bun'],
   ['albumina', 'alb'],
   ['globulina', 'globulinas', 'glob'],
-  ['glicose', 'glicemia', 'glu'],
+  ['glicose', 'glicemia', 'glicose glicemia', 'glu'],
   ['colesterol', 'colesterol total'],
   ['colesterol hdl', 'hdl'],
   ['colesterol ldl', 'ldl'],
@@ -261,8 +261,8 @@ export const PARAMETER_ALIAS_GROUPS: string[][] = [
   ['frutosamina'],
   ['reticulocitos', 'reticulocito'],
   ['fibrinogenio', 'fibrinogenio plasmatico'],
-  ['t4 total', 'tiroxina total'],
-  ['t4 livre', 'tiroxina livre'],
+  ['t4 total', 'tiroxina total', 'tt4', 't4t'],
+  ['t4 livre', 'tiroxina livre', 'ft4', 't4l'],
   ['tsh', 'tsh canino', 'tsh felino'],
   ['cortisol basal', 'cortisol'],
   ['relacao up c', 'upc', 'relacao proteina creatinina urinaria'],
@@ -587,7 +587,7 @@ export function expandInlineReferenceSegments(rawLine: string): string[] {
     );
     const splitInline = splitSectionHeaders
       .replace(
-        /(?:,\s*|(?<=(?:\d|%|\/(?:dL|L|uL|µL|mL|mm3|mm³)|fL|pg|\)))\s+)([A-ZÀ-Ý][A-Za-zÀ-ÿ0-9./()%\-\s]{1,42}:)(?=\s*(?:\d|[<>≤≥]|ate|até|menor|maior|nao|não|negativo|ausente))/g,
+        /(?:,\s*|(?<=(?:(?<![A-Za-zÀ-ÿ])\d|%|\/(?:dL|dl|L|l|uL|ul|µL|µl|mL|ml|mm3|mm³)|fL|fl|pg|ng|ug|µg|pmol\/L|mUI\/L|\)))\s+)([A-ZÀ-Ý][A-Za-zÀ-ÿ0-9./()%\-\s]{1,42}:)(?=\s*(?:\d|[<>≤≥]|ate|até|menor|maior|nao|não|negativo|ausente))/g,
         '\n$1'
       )
       .split('\n')
@@ -601,7 +601,8 @@ export function expandInlineReferenceSegments(rawLine: string): string[] {
     const next = expanded[i + 1];
     const isStandaloneLabel =
       !/^\[[^\]]+\]$/.test(cur) &&
-      !/\d/.test(cur) &&
+      !/^\d/.test(cur) &&
+      !/\d\s*(?:a|ate|até|-|–|—)\s*\d/i.test(cur) &&
       cur.length <= 48 &&
       (!cur.includes(':') || /:\s*$/.test(cur));
     const nextLooksLikeRange =
@@ -1362,6 +1363,106 @@ export function normalizePatientIdentificationOrder(html: string): string {
   );
 }
 
+export interface DualCultureSection {
+  title: string;
+  rows: Array<{ key: string; label: string; valueText: string }>;
+}
+
+/**
+ * Identifica exames de Cultura de Aeróbios e Anaeróbios (ex.: código 140) ou qualquer
+ * exame cujos campos preenchidos utilizem prefixos `aerobio(s)_` / `anaerobio(s)_`.
+ */
+export function isDualCultureExam(
+  exam: Pick<Exam, 'code' | 'name'> | undefined,
+  dynamicContent?: Record<string, any> | null
+): boolean {
+  const keys = Object.keys(dynamicContent || {}).filter(
+    (k) =>
+      k !== '__rich_report_html__' &&
+      !isMaterialOrMethodKey(k) &&
+      dynamicContent?.[k] !== undefined &&
+      dynamicContent?.[k] !== null &&
+      String(dynamicContent?.[k]).trim() !== ''
+  );
+  if (keys.some((k) => /^(?:aerobios?|anaerobios?)_/i.test(k))) {
+    return true;
+  }
+  const code = String(exam?.code || '').trim().toUpperCase();
+  const name = String(exam?.name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return (code === '140' || (name.includes('aerobio') && name.includes('anaerobio'))) && keys.length > 0;
+}
+
+/**
+ * Agrupa dinamicamente campos `aerobios_*` / `aerobio_*` em CULTURA DE AERÓBIOS,
+ * `anaerobios_*` / `anaerobio_*` em CULTURA DE ANAERÓBIOS e demais campos em OBSERVAÇÕES GERAIS,
+ * removendo o prefixo repetido do rótulo visual da linha.
+ */
+export function buildDualCultureSections(
+  fields: Exam['input_fields'] | undefined,
+  dynamicContent?: Record<string, any> | null
+): DualCultureSection[] {
+  const raw = dynamicContent || {};
+  const sortedFields = [...(fields || [])].sort(
+    (a, b) => (a?.display_order ?? 999) - (b?.display_order ?? 999)
+  );
+  const fieldByKey = new Map(sortedFields.map((f) => [f.field_name, f]));
+
+  const orderedKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const f of sortedFields) {
+    if (f?.field_name && Object.prototype.hasOwnProperty.call(raw, f.field_name)) {
+      seen.add(f.field_name);
+      orderedKeys.push(f.field_name);
+    }
+  }
+  for (const k of Object.keys(raw)) {
+    if (!seen.has(k)) orderedKeys.push(k);
+  }
+
+  const aerobiosRows: DualCultureSection['rows'] = [];
+  const anaerobiosRows: DualCultureSection['rows'] = [];
+  const otherRows: DualCultureSection['rows'] = [];
+
+  for (const key of orderedKeys) {
+    if (key === '__rich_report_html__' || isMaterialOrMethodKey(key)) continue;
+    const val = raw[key];
+    if (val === undefined || val === null || String(val).trim() === '') continue;
+
+    const fieldDef = fieldByKey.get(key);
+    const rawLabel = fieldDef?.field_label || key;
+    const unit = fieldDef?.unit ? ` ${fieldDef.unit}` : '';
+    const valueText = `${String(val).trim()}${unit}`;
+
+    if (/^aerobios?_/i.test(key)) {
+      const cleanLabel = rawLabel.replace(/^aer[oó]bios?\s*[-–—:]\s*/i, '').trim() || rawLabel;
+      aerobiosRows.push({ key, label: cleanLabel, valueText });
+    } else if (/^anaerobios?_/i.test(key)) {
+      const cleanLabel = rawLabel.replace(/^anaer[oó]bios?\s*[-–—:]\s*/i, '').trim() || rawLabel;
+      anaerobiosRows.push({ key, label: cleanLabel, valueText });
+    } else {
+      otherRows.push({ key, label: rawLabel, valueText });
+    }
+  }
+
+  const sections: DualCultureSection[] = [];
+  if (aerobiosRows.length > 0) {
+    sections.push({ title: 'CULTURA DE AERÓBIOS', rows: aerobiosRows });
+  }
+  if (anaerobiosRows.length > 0) {
+    sections.push({ title: 'CULTURA DE ANAERÓBIOS', rows: anaerobiosRows });
+  }
+  if (otherRows.length > 0) {
+    sections.push({
+      title: sections.length > 0 ? 'OBSERVAÇÕES GERAIS' : 'RESULTADOS',
+      rows: otherRows,
+    });
+  }
+  return sections;
+}
+
 /**
  * SRP & OCP: Domain service responsible for HU-05
  * Renders dynamic report templates replacing tags like {{logo}}, {{paciente}}, {{protocolo}}, {{resultados}}, {{referencias}}, {{assinaturas}}.
@@ -1516,6 +1617,39 @@ export class ReportRendererService {
       </thead>
       <tbody>${hemoRowsHtml}</tbody>
     </table>${extraSectionHtml}${materialMethodFooterHtml}</div>`;
+    } else if (isDualCultureExam(exam, result.dynamic_content || {})) {
+      const cultureSections = buildDualCultureSections(
+        exam.input_fields || [],
+        result.dynamic_content || {}
+      );
+      const sectionsHtml = cultureSections
+        .map((sec) => {
+          const rowsHtml = sec.rows
+            .map((row, idx) => {
+              const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
+              const labelHtml = escapeHtml(decodeHtmlEntities(row.label));
+              const valHtml = escapeHtml(decodeHtmlEntities(row.valueText)).replace(/\r?\n/g, '<br/>');
+              return `<tr style="background:${rowBg};">
+                <td style="padding:7px 10px;border:1px solid #cbd5e1;font-weight:600;color:#334155;width:38%;vertical-align:top;">${labelHtml}</td>
+                <td style="padding:7px 10px;border:1px solid #cbd5e1;color:#0b2240;font-weight:700;width:62%;vertical-align:top;">${valHtml}</td>
+              </tr>`;
+            })
+            .join('');
+          return `<div class="vetlife-culture-section" style="margin-bottom:12px;">
+            <div style="background:#e6f4f4;border:1px solid #cbd5e1;border-bottom:none;padding:6px 10px;font-weight:800;color:#0b2240;letter-spacing:0.5px;font-size:11px;text-transform:uppercase;">${escapeHtml(sec.title)}</div>
+            <table style="width:100%;border-collapse:collapse;table-layout:fixed;margin:0;font-size:12px;">
+              <thead>
+                <tr style="background:#118a8a;color:#ffffff;text-align:left;">
+                  <th style="padding:7px 10px;border:1px solid #118a8a;width:38%;font-weight:700;">Parâmetro Analisado</th>
+                  <th style="padding:7px 10px;border:1px solid #118a8a;width:62%;font-weight:700;">Resultado</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>`;
+        })
+        .join('');
+      resultadosContent = `<div style="margin-top:12px;margin-bottom:14px;clear:both;display:block;">${sectionsHtml}${materialMethodFooterHtml}</div>`;
     } else {
       const analyteEntries = visibleEntries.filter(([key]) => !isMaterialOrMethodKey(key));
       const resultsRows = analyteEntries

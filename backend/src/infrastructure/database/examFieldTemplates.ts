@@ -143,6 +143,32 @@ const CULTURA_ANTIBIOGRAMA_FIELDS: FieldBlueprint[] = [
   fArea('nota_tecnica', 'Nota Técnica / Observações', false),
 ];
 
+const CULTURA_AEROBIOS_ANAEROBIOS_FIELDS: FieldBlueprint[] = [
+  fSelect('aerobios_crescimento', 'Aeróbios - Crescimento Bacteriano', [
+    'Positivo (> 100.000 UFC/mL)',
+    'Crescimento moderado (10.000 a 100.000 UFC/mL)',
+    'Positivo (Crescimento em meio de cultivo)',
+    'Ausência de crescimento bacteriano em 48h',
+  ], false),
+  fText('aerobios_agente_isolado', 'Aeróbios - Microrganismo Isolado', '', false),
+  fNum('aerobios_contagem_colonia', 'Aeróbios - Contagem de Colônias', 'UFC/mL', false),
+  fText('aerobios_antibiograma_sensivel', 'Aeróbios - Antimicrobianos Sensíveis (S)', '', false),
+  fText('aerobios_antibiograma_intermediario', 'Aeróbios - Antimicrobianos Intermediários (I)', '', false),
+  fText('aerobios_antibiograma_resistente', 'Aeróbios - Antimicrobianos Resistentes (R)', '', false),
+  fSelect('anaerobios_crescimento', 'Anaeróbios - Crescimento Bacteriano', [
+    'Positivo (> 100.000 UFC/mL)',
+    'Crescimento moderado (10.000 a 100.000 UFC/mL)',
+    'Positivo (Crescimento em meio de cultivo)',
+    'Ausência de crescimento bacteriano em 72h',
+  ], false),
+  fText('anaerobios_agente_isolado', 'Anaeróbios - Microrganismo Isolado', '', false),
+  fNum('anaerobios_contagem_colonia', 'Anaeróbios - Contagem de Colônias', 'UFC/mL', false),
+  fText('anaerobios_antibiograma_sensivel', 'Anaeróbios - Antimicrobianos Sensíveis (S)', '', false),
+  fText('anaerobios_antibiograma_intermediario', 'Anaeróbios - Antimicrobianos Intermediários (I)', '', false),
+  fText('anaerobios_antibiograma_resistente', 'Anaeróbios - Antimicrobianos Resistentes (R)', '', false),
+  fArea('nota_tecnica', 'Nota Técnica / Observações', false),
+];
+
 // =============================================================================
 // PRE-FILLED RICH TEXT TEMPLATES (ONLY FOR EXAMS THAT BENEFIT FROM THEM)
 // =============================================================================
@@ -328,6 +354,26 @@ const PARASITOLOGIA_DEFAULT_HTML = `<h3>EXAME PARASITOLÓGICO DE FEZES</h3>
 <p><strong>Métodos Empregados:</strong> Flutuação em solução saturada (Willis), Centrífugo-flutuação em sulfato de zinco (Faust) e Sedimentação espontânea (Hoffman).</p>
 <p><strong>Resultado:</strong> <strong>Negativo</strong> — Não foram observados ovos de helmintos, larvas ou cistos/oocistos de protozoários na amostra analisada.</p>
 <p><strong>Nota:</strong> Devido à eliminação intermitente de cistos de protozoários (como <em>Giardia</em> spp.), recomenda-se coleta seriada de 3 amostras em dias alternados em caso de suspeita clínica.</p>`;
+
+const CULTURA_AEROBIOS_ANAEROBIOS_DEFAULT_HTML = `<h3>CULTURA DE AERÓBIOS</h3>
+<p><strong>Resultado da Cultura (Aeróbios):</strong> <strong>________________________________________</strong></p>
+<p><strong>Microrganismo Isolado:</strong> <em>________________________________________</em></p>
+<p><strong>Antibiograma (Aeróbios):</strong></p>
+<ul>
+  <li><strong>Sensível (S):</strong> ________________________________________</li>
+  <li><strong>Intermediário (I):</strong> ________________________________________</li>
+  <li><strong>Resistente (R):</strong> ________________________________________</li>
+</ul>
+<hr/>
+<h3>CULTURA DE ANAERÓBIOS</h3>
+<p><strong>Resultado da Cultura (Anaeróbios):</strong> <strong>________________________________________</strong></p>
+<p><strong>Microrganismo Isolado:</strong> <em>________________________________________</em></p>
+<p><strong>Antibiograma (Anaeróbios):</strong></p>
+<ul>
+  <li><strong>Sensível (S):</strong> ________________________________________</li>
+  <li><strong>Intermediário (I):</strong> ________________________________________</li>
+  <li><strong>Resistente (R):</strong> ________________________________________</li>
+</ul>`;
 
 const CULTURA_ANTIBIOGRAMA_DEFAULT_HTML = `<h3>CULTURA BACTERIANA E ANTIBIOGRAMA</h3>
 <p><strong>Resultado da Cultura:</strong> <strong>________________________________________</strong></p>
@@ -995,7 +1041,7 @@ const CODE_TEMPLATES: Record<string, ExamTemplateConfig> = {
   },
   '138': { report_mode: 'hybrid', default_report_html: CULTURA_ANTIBIOGRAMA_DEFAULT_HTML, input_fields: CULTURA_ANTIBIOGRAMA_FIELDS },
   '139': { report_mode: 'hybrid', default_report_html: CULTURA_ANTIBIOGRAMA_DEFAULT_HTML, input_fields: CULTURA_ANTIBIOGRAMA_FIELDS },
-  '140': { report_mode: 'hybrid', default_report_html: CULTURA_ANTIBIOGRAMA_DEFAULT_HTML, input_fields: CULTURA_ANTIBIOGRAMA_FIELDS },
+  '140': { report_mode: 'hybrid', default_report_html: CULTURA_AEROBIOS_ANAEROBIOS_DEFAULT_HTML, input_fields: CULTURA_AEROBIOS_ANAEROBIOS_FIELDS },
   '141': { report_mode: 'hybrid', default_report_html: CULTURA_ANTIBIOGRAMA_DEFAULT_HTML, input_fields: CULTURA_ANTIBIOGRAMA_FIELDS },
   '143': { report_mode: 'hybrid', default_report_html: CULTURA_ANTIBIOGRAMA_DEFAULT_HTML, input_fields: CULTURA_ANTIBIOGRAMA_FIELDS },
   '144': { report_mode: 'hybrid', default_report_html: CULTURA_ANTIBIOGRAMA_DEFAULT_HTML, input_fields: CULTURA_ANTIBIOGRAMA_FIELDS },

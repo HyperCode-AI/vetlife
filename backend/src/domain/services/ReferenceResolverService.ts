@@ -324,25 +324,56 @@ export class ReferenceResolverService {
 
     // Verifica se existem campos analíticos do perfil ainda não cobertos pelas refs diretas/herdadas
     // e complementa com referências individuais compatíveis (mesma espécie/sexo/idade) cadastradas
-    // em outros exames do catálogo (ex.: ALT/TGP e CREATININA individuais para o perfil [01CAT]).
+    // em outros exames do catálogo (ex.: ALT/TGP, CREATININA, GLICOSE/GLICEMIA, PROTEÍNA TOTAL).
     const baseSnapshot = combined.length > 0 ? this.buildReferenceSnapshotText(combined) : '';
     const normalizedGender = this.normalizeGender(gender);
 
-    const otherRefs = allReferences.filter((ref) => {
+    const isCompositePanelExamName = (rawName: string): boolean => {
+      const n = String(rawName || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      return /^(painel|perfil|check\s*up)\b/.test(n) || n.includes(',');
+    };
+
+    const matchesExamOrParamName = (fName: string, fLabel: string, candidate: string): boolean => {
+      const trimmed = String(candidate || '').trim();
+      if (!trimmed) return false;
+      if (matchesParameterName(fName, fLabel, trimmed)) return true;
+      if (trimmed.includes('/')) {
+        return trimmed
+          .split('/')
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .some((part) => matchesParameterName(fName, fLabel, part));
+      }
+      return false;
+    };
+
+    const sameSpeciesOtherRefs = allReferences.filter((ref) => {
       if (ref.exam_id === examId) return false;
       const content = sanitizeReferenceText(String(ref.reference_text_content || ''));
-      if (!content || /[|\n;]/.test(content)) return false;
-      const speciesMatch = this.isSpeciesCompatible(ref.species, species);
+      if (!content) return false;
+      return this.isSpeciesCompatible(ref.species, species);
+    });
+
+    if (sameSpeciesOtherRefs.length === 0) {
+      return combined;
+    }
+
+    const isExactDemographic = (ref: ExamReference): boolean => {
       const refGender = this.normalizeGender(ref.gender);
       const genderMatch =
         refGender === 'AMBOS' || normalizedGender === 'AMBOS' || refGender === normalizedGender;
       const ageMatch = ageDays >= ref.min_age_days && ageDays <= ref.max_age_days;
-      return speciesMatch && genderMatch && ageMatch;
-    });
+      return genderMatch && ageMatch;
+    };
 
-    if (otherRefs.length === 0) {
-      return combined;
-    }
+    // Prioriza refs exatas (espécie+sexo+idade), com fallback dentro da mesma espécie
+    const orderedOtherRefs = [
+      ...sameSpeciesOtherRefs.filter(isExactDemographic),
+      ...sameSpeciesOtherRefs.filter((r) => !isExactDemographic(r)),
+    ];
 
     for (const field of inputFields) {
       if (field.field_type !== 'number') continue;
@@ -354,29 +385,49 @@ export class ReferenceResolverService {
         resolveSideBySideReference(fName, fLabel, baseSnapshot, combined) !== '—';
       if (alreadyCovered) continue;
 
-      const matchedIndividual = otherRefs.find((ref) => {
-        if (seenIds.has(ref.id)) return false;
-        const paramName = String(ref.parameter_name || '').trim();
-        if (paramName && matchesParameterName(fName, fLabel, paramName)) {
-          return true;
-        }
-        const linkedExam = examById.get(ref.exam_id);
-        if (linkedExam?.name && matchesParameterName(fName, fLabel, linkedExam.name)) {
-          return true;
-        }
-        return false;
-      });
+      let chosenRef: ExamReference | null = null;
+      let chosenValue: string | null = null;
 
-      if (matchedIndividual) {
-        seenIds.add(matchedIndividual.id);
-        const linkedExam = examById.get(matchedIndividual.exam_id);
-        const enrichedParamName =
-          (matchedIndividual.parameter_name || '').trim() ||
-          linkedExam?.name ||
-          fLabel;
+      for (const ref of orderedOtherRefs) {
+        if (seenIds.has(ref.id)) continue;
+        const linkedExam = examById.get(ref.exam_id);
+        const linkedName = String(linkedExam?.name || '').trim();
+        const linkedIsComposite = isCompositePanelExamName(linkedName);
+        const paramName = String(ref.parameter_name || '').trim();
+        const content = sanitizeReferenceText(String(ref.reference_text_content || ''));
+        const isMultiSegment = /[|\n;•]/.test(content);
+
+        // 1) Referência individual (sem múltiplos segmentos): casa por parameter_name ou nome de exame NÃO-composto
+        if (!isMultiSegment) {
+          const matchedByParam = paramName && matchesExamOrParamName(fName, fLabel, paramName);
+          const matchedByExam =
+            !linkedIsComposite && linkedName && matchesExamOrParamName(fName, fLabel, linkedName);
+          if (matchedByParam || matchedByExam) {
+            chosenRef = ref;
+            chosenValue = content;
+            break;
+          }
+          continue;
+        }
+
+        // 2) Exame não-composto com múltiplas linhas (ex.: PROTEÍNA TOTAL E FRAÇÕES ou GLICOSE com sub-linhas):
+        //    extrai apenas o segmento correspondente ao campo para não vazar o bloco inteiro
+        if (!linkedIsComposite) {
+          const extracted = resolveSideBySideReference(fName, fLabel, content);
+          if (extracted && extracted !== '—') {
+            chosenRef = ref;
+            chosenValue = extracted;
+            break;
+          }
+        }
+      }
+
+      if (chosenRef && chosenValue) {
+        seenIds.add(chosenRef.id);
         combined.push({
-          ...matchedIndividual,
-          parameter_name: enrichedParamName,
+          ...chosenRef,
+          parameter_name: fLabel,
+          reference_text_content: chosenValue,
         });
       }
     }

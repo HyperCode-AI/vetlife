@@ -2536,7 +2536,195 @@ async function runCrudUnitTests(): Promise<void> {
     console.log('✅ [24/24] Unit Test: getNextProtocolCode() leve em createOrder + geração imediata de etiquetas');
   }
 
-  console.log('\n🎉 TODOS OS 24 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 25. ROUND 14: Check Up 2 (001) Albumina ≠ Glicose, Check Up Geral (002) Proteína Total/Glicose,
+  //     Painel Tireoidiano (028) T4 Livre/T4 Total/TSH e Cultura Aeróbios/Anaeróbios (140) em 2 seções
+  // =========================================================================
+  {
+    const refResolver25 = new ReferenceResolverService();
+    const renderer25 = new ReportRendererService();
+    const allExams25 = await examUC.listExams();
+    const allOrders25 = await orderUC.listOrders();
+    const baseOrder25 = allOrders25[0];
+    const defaultTpl25 = await repo.getDefaultReportTemplate();
+
+    const exam001 = allExams25.find((e) => e.code === '001')!;
+    const exam002 = allExams25.find((e) => e.code === '002')!;
+    const examGlicose = allExams25.find((e) => /glicose/i.test(e.name) && !/painel|perfil/i.test(e.name))!;
+    const examProtTotal = allExams25.find((e) => /prote[ií]na\s+total$/i.test(e.name.trim()))!;
+    const examAlbumina = allExams25.find((e) => /^albumina$/i.test(e.name.trim()))!;
+
+    // 25a. Check Up 2 (001): Albumina NÃO pode puxar referência de Glicose de outro painel composto
+    const refs25 = [
+      {
+        id: 'ref-25-diabetes-panel',
+        exam_id: allExams25.find((e) => /diabetes/i.test(e.name))?.id || 'exam-panel-other',
+        parameter_name: '',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: '70 - 110 mg/dL',
+      },
+      {
+        id: 'ref-25-glicose',
+        exam_id: examGlicose.id,
+        parameter_name: 'GLICOSE/GLICEMIA',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 365,
+        max_age_days: 9125,
+        reference_text_content: '65 - 118 mg/dL',
+      },
+      {
+        id: 'ref-25-prot-total',
+        exam_id: examProtTotal.id,
+        parameter_name: 'PROTEÍNA TOTAL',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: '5,4 - 7,5 g/dL',
+      },
+      {
+        id: 'ref-25-albumina',
+        exam_id: examAlbumina.id,
+        parameter_name: 'ALBUMINA',
+        species: 'Canino',
+        gender: 'Ambos' as const,
+        min_age_days: 0,
+        max_age_days: 9125,
+        reference_text_content: '2,6 - 3,3 g/dL',
+      },
+    ];
+
+    const resolved001 = refResolver25.resolveReferencesForPatient(
+      refs25,
+      exam001.id,
+      'Canino',
+      'M',
+      730,
+      { inputFields: exam001.input_fields, allExams: allExams25 }
+    );
+    const snap001 = refResolver25.buildReferenceSnapshotText(resolved001);
+    assert.strictEqual(
+      resolveSideBySideReference('albumina', 'Albumina', snap001, resolved001),
+      '2,6 - 3,3 g/dL',
+      'Check Up 2 (001): Albumina deve puxar apenas sua própria referência e nunca a de Glicose'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('glicose', 'Glicose', snap001, resolved001),
+      '65 - 118 mg/dL',
+      'Check Up 2 (001): Glicose deve casar com GLICOSE/GLICEMIA'
+    );
+
+    // 25b. Check Up Geral (002): Proteína Total e Glicose (mesmo para filhote via fallback mesma espécie)
+    const resolved002 = refResolver25.resolveReferencesForPatient(
+      refs25,
+      exam002.id,
+      'Canino',
+      'F',
+      180,
+      { inputFields: exam002.input_fields, allExams: allExams25 }
+    );
+    const snap002 = refResolver25.buildReferenceSnapshotText(resolved002);
+    assert.strictEqual(
+      resolveSideBySideReference('proteinas_totais', 'Proteína Total', snap002, resolved002),
+      '5,4 - 7,5 g/dL',
+      'Check Up Geral (002): Proteína Total deve herdar referência de PROTEÍNA TOTAL'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('glicose', 'Glicose', snap002, resolved002),
+      '65 - 118 mg/dL',
+      'Check Up Geral (002): Glicose deve herdar referência de GLICOSE/GLICEMIA (com fallback mesma espécie)'
+    );
+
+    // 25c. Painel Tireoidiano Completo (028): T4 Livre, TSH Canino e T4 Total sem cruzamento
+    const ref028Inline =
+      'T4 Livre: 0,60 - 3,0 ng/dL TSH Canino: 0,10 - 0,60 ng/mL\nT4 Total: 1,0 - 4,0 ug/dL';
+    assert.strictEqual(
+      resolveSideBySideReference('t4_livre', 'T4 Livre', ref028Inline),
+      '0,60 - 3,0 ng/dL',
+      'Painel 028: T4 Livre deve casar exatamente com sua faixa (sem confundir com T4 Total)'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('t4_total', 'T4 Total', ref028Inline),
+      '1,0 - 4,0 ug/dL',
+      'Painel 028: T4 Total deve casar exatamente com sua faixa'
+    );
+    assert.strictEqual(
+      resolveSideBySideReference('tsh', 'TSH', ref028Inline),
+      '0,10 - 0,60 ng/mL',
+      'Painel 028: TSH deve casar exatamente com TSH Canino'
+    );
+
+    const ref028Multiline = 'T4 Livre\n0,60 - 3,0 ng/dL\nT4 Total\n1,0 - 4,0 ug/dL';
+    assert.strictEqual(
+      resolveSideBySideReference('t4_livre', 'T4 Livre', ref028Multiline),
+      '0,60 - 3,0 ng/dL',
+      'Painel 028: rótulo standalone com dígito ("T4 Livre") em linha separada deve mesclar corretamente com a faixa'
+    );
+
+    // 25d. Cultura de Aeróbios e Anaeróbios (140): 2 seções separadas no HTML e no PDF nativo
+    const exam140 = allExams25.find((e) => e.code === '140')!;
+    assert.ok(
+      (exam140.input_fields || []).some((f) => f.field_name.startsWith('aerobios_')) &&
+        (exam140.input_fields || []).some((f) => f.field_name.startsWith('anaerobios_')),
+      'Exame 140 deve possuir campos padronizados aerobios_* e anaerobios_*'
+    );
+    const cultureResult140 = {
+      ...baseOrder25.results![0],
+      id: 'res-cultura-140-25',
+      exam_id: exam140.id,
+      exam: exam140,
+      rich_report_html: null,
+      dynamic_content: {
+        aerobios_crescimento: 'Positivo (> 100.000 UFC/mL)',
+        aerobios_agente_isolado: 'Staphylococcus pseudintermedius',
+        aerobios_antibiograma_sensivel: 'Amoxicilina + Clavulanato, Cefalexina',
+        aerobios_antibiograma_resistente: 'Penicilina G',
+        anaerobios_crescimento: 'Positivo (Crescimento em meio de cultivo)',
+        anaerobios_agente_isolado: 'Bacteroides fragilis',
+        anaerobios_antibiograma_sensivel: 'Metronidazol, Clindamicina',
+        nota_tecnica: 'Amostra processada em aerobiose e anaerobiose estrita.',
+      },
+      reference_snapshot: '',
+      matched_references: [],
+    };
+    const cultureHtml140 = renderer25.renderExamResultHtml({
+      template: defaultTpl25,
+      order: baseOrder25,
+      patient: baseOrder25.patient!,
+      vet: baseOrder25.vet!,
+      exam: exam140,
+      result: cultureResult140,
+    });
+    assert.ok(
+      cultureHtml140.includes('CULTURA DE AERÓBIOS') &&
+        cultureHtml140.includes('CULTURA DE ANAERÓBIOS') &&
+        cultureHtml140.includes('Staphylococcus pseudintermedius') &&
+        cultureHtml140.includes('Bacteroides fragilis'),
+      'HTML do exame 140 deve renderizar as duas seções separadas (CULTURA DE AERÓBIOS e CULTURA DE ANAERÓBIOS)'
+    );
+
+    const culturePdf140 = buildOrderPdfBuffer(
+      { ...baseOrder25, results: [cultureResult140] },
+      cultureResult140.id,
+      undefined,
+      defaultTpl25
+    ).toString('latin1');
+    assert.ok(
+      culturePdf140.includes(encodePdfWinAnsiLiteral('CULTURA DE AERÓBIOS')) &&
+        culturePdf140.includes(encodePdfWinAnsiLiteral('CULTURA DE ANAERÓBIOS')) &&
+        culturePdf140.includes('Staphylococcus pseudintermedius') &&
+        culturePdf140.includes('Bacteroides fragilis'),
+      'PDF nativo do exame 140 deve renderizar as duas seções separadas (CULTURA DE AERÓBIOS e CULTURA DE ANAERÓBIOS)'
+    );
+
+    console.log('✅ [25/25] Unit Test: Check Up 2 (001), Check Up Geral (002), Tireoidiano (028) e Cultura Aeróbios/Anaeróbios (140)');
+  }
+
+  console.log('\n🎉 TODOS OS 25 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

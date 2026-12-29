@@ -1821,47 +1821,59 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     const sb = getSupabaseClient();
     let orders: Order[];
     if (sb) {
-      // Listagem leve: NUNCA fazer select('*') em exam_results (coluna `attachments` tem ~8MB+ de base64,
-      // causando statement timeout no Postgres e estourando o limite de 4.5MB da Vercel Serverless).
-      // Anexos completos e rendered_html são hidratados sob demanda em findOrderById / hydrateSingleSupabaseOrder.
-      const lightweightResultColsWithRich =
-        'id, order_id, exam_id, applied_price, dynamic_content, rich_report_html, reference_snapshot, pdf_url, released_at, released_by';
-      const lightweightResultColsBase =
+      // Listagem leve: NUNCA fazer select('*') em exam_results (coluna `attachments` tem ~8MB+ de base64)
+      // nem selecionar `rich_report_html` (coluna ausente em produção -> HTTP 400).
+      // Também embutimos apenas um resumo leve de `exam` (sem `input_fields`, `prices`, `label_templates`,
+      // `default_report_html`) e `matched_references: []` para manter GET /api/v1/orders bem abaixo de 4,5 MB
+      // da Vercel Serverless. O objeto completo é hidratado sob demanda em findOrderById / hydrateSingleSupabaseOrder.
+      const lightweightResultCols =
         'id, order_id, exam_id, applied_price, dynamic_content, reference_snapshot, pdf_url, released_at, released_by';
 
-      const fetchLightExamResults = async (): Promise<any[]> => {
-        const primary = await sb.from('exam_results').select(lightweightResultColsWithRich);
-        if (!primary.error) {
-          return primary.data || [];
-        }
-        if (/rich_report_html/i.test(primary.error.message)) {
-          const fallback = await sb.from('exam_results').select(lightweightResultColsBase);
-          if (fallback.error) throw new Error(fallback.error.message);
-          return fallback.data || [];
-        }
-        throw new Error(primary.error.message);
-      };
-
-      const [{ data: rawOrders, error: ordersErr }, rawResults, { data: rawPatients }, { data: rawVets }, exams, allRefs, templates, priceTables] =
-        await Promise.all([
-          sb.from('orders').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
-          fetchLightExamResults(),
-          sb.from('patients').select('*'),
-          sb.from('vets').select('*'),
-          this.listExams(),
-          this.listExamReferences(),
-          this.listReportTemplates(),
-          this.listPriceTables(),
-        ]);
+      const [
+        { data: rawOrders, error: ordersErr },
+        { data: rawResults, error: resultsErr },
+        { data: rawPatients },
+        { data: rawVets },
+        exams,
+        { data: rawPriceTables },
+      ] = await Promise.all([
+        sb.from('orders').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
+        sb.from('exam_results').select(lightweightResultCols),
+        sb.from('patients').select('*'),
+        sb.from('vets').select('*'),
+        this.listExams(),
+        sb.from('price_tables').select('id, name'),
+      ]);
 
       if (ordersErr) throw new Error(ordersErr.message);
+      if (resultsErr) throw new Error(resultsErr.message);
 
-      const patMap = new Map((rawPatients || []).map((p: any) => [p.id, this.referenceResolver.enrichPatientWithAge(p as Patient)]));
+      const patMap = new Map(
+        (rawPatients || []).map((p: any) => [p.id, this.referenceResolver.enrichPatientWithAge(p as Patient)])
+      );
       const vetMap = new Map((rawVets || []).map((v: any) => [v.id, v as Vet]));
-      const examMap = new Map(exams.map((e) => [e.id, e]));
-      const ptMap = new Map(priceTables.map((pt) => [pt.id, pt]));
-      const tplMap = new Map(templates.map((t) => [t.id, t]));
-      const defaultTpl = templates.find((t) => t.is_default) || templates[0];
+      const slimExamMap = new Map<string, Exam>(
+        exams.map((e) => [
+          e.id,
+          {
+            id: e.id,
+            code: e.code,
+            name: e.name,
+            section: e.section,
+            delivery_days: e.delivery_days,
+            delivery_time_label: e.delivery_time_label,
+            tube_type: e.tube_type,
+            label_qty: e.label_qty,
+            reference_template_id: e.reference_template_id,
+            report_material: e.report_material ?? null,
+            report_method: e.report_method ?? null,
+            report_mode: e.report_mode,
+            base_price: e.base_price,
+            material: e.material,
+          } as Exam,
+        ])
+      );
+      const ptMap = new Map((rawPriceTables || []).map((pt: any) => [pt.id, pt]));
 
       const resultsByOrderId = new Map<string, ExamResult[]>();
       for (const r of (rawResults || []) as ExamResult[]) {
@@ -1874,41 +1886,20 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         const patient = patMap.get(ord.patient_id);
         const vet = vetMap.get(ord.vet_id);
         const pt = ord.price_table_id ? ptMap.get(ord.price_table_id) : undefined;
-        let resolvedOrderTemplate: ReportTemplate | undefined;
         const results = (resultsByOrderId.get(ord.id) || []).map((r) => {
-          const exam = examMap.get(r.exam_id);
-          const matchedRefs =
-            exam && patient
-              ? this.referenceResolver.resolveReferencesForPatient(
-                  allRefs,
-                  exam.id,
-                  patient.species,
-                  patient.gender,
-                  patient.age_days || 365,
-                  { inputFields: exam.input_fields, allExams: exams }
-                )
-              : [];
-          const refSnapshot =
-            matchedRefs.length > 0
-              ? this.referenceResolver.buildReferenceSnapshotText(matchedRefs)
-              : r.reference_snapshot || this.referenceResolver.buildReferenceSnapshotText(matchedRefs);
-          const tpl = (exam?.reference_template_id && tplMap.get(exam.reference_template_id)) || defaultTpl;
-          if (!resolvedOrderTemplate && tpl) {
-            resolvedOrderTemplate = tpl;
-          }
+          const slimExam = slimExamMap.get(r.exam_id);
           const resolvedRichHtml =
-            r.rich_report_html ??
-            (typeof r.dynamic_content?.__rich_report_html__ === 'string'
+            typeof r.dynamic_content?.__rich_report_html__ === 'string'
               ? r.dynamic_content.__rich_report_html__
-              : null);
+              : null;
           return {
             ...r,
             attachments: [],
             rich_report_html: resolvedRichHtml,
             applied_price: Number(r.applied_price),
-            reference_snapshot: refSnapshot,
-            exam,
-            matched_references: matchedRefs,
+            reference_snapshot: r.reference_snapshot || '',
+            exam: slimExam,
+            matched_references: [],
             rendered_html: '',
           } as ExamResult;
         });
@@ -1920,7 +1911,6 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           patient,
           vet,
           results,
-          template: resolvedOrderTemplate || defaultTpl,
         };
       });
     } else {

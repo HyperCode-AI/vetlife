@@ -503,6 +503,9 @@ const REFERENCE_ALIAS_GROUPS: string[][] = [
   ['calcio', 'ca'],
   ['fosforo', 'p'],
   ['acido urico', 'urato'],
+  ['t4 livre', 'tiroxina livre', 'ft4', 't4l'],
+  ['t4 total', 'tiroxina total', 'tt4', 't4t'],
+  ['tsh', 'tsh canino', 'tsh felino', 'hormonio tireoestimulante'],
 ];
 
 const SECTION_HEADER_PREFIXES = new Set([
@@ -608,11 +611,11 @@ function hasQualifierConflict(textA: string, textB: string): boolean {
   }
 
   // 3. T4: livre vs total
-  const aIsT4 = /\bt4\b|\bft4\b|\btt4\b|\btiroxina\b/.test(a);
-  const bIsT4 = /\bt4\b|\bft4\b|\btt4\b|\btiroxina\b/.test(b);
+  const aIsT4 = /\bt4[lt]?\b|\bft4\b|\btt4\b|\btiroxina\b/.test(a);
+  const bIsT4 = /\bt4[lt]?\b|\bft4\b|\btt4\b|\btiroxina\b/.test(b);
   if (aIsT4 && bIsT4) {
-    const aLivre = /\blivres?\b|\bfree\b|\bft4\b/.test(a);
-    const bLivre = /\blivres?\b|\bfree\b|\bft4\b/.test(b);
+    const aLivre = /\blivres?\b|\bfree\b|\bft4\b|\bt4l\b/.test(a);
+    const bLivre = /\blivres?\b|\bfree\b|\bft4\b|\bt4l\b/.test(b);
     if (aLivre !== bLivre) return true;
   }
 
@@ -660,6 +663,13 @@ function buildParameterMatchTerms(fieldName: string, fieldLabel: string): string
       }
     }
 
+    // Strip parenthetical method/qualifier notes so "T4 Livre (Quimioluminescência)" yields "t4 livre"
+    const withoutParens = String(raw || '').replace(/\([^)]*\)/g, ' ').trim();
+    if (withoutParens && withoutParens !== raw) {
+      const normNoParens = normalizeReferenceTerm(withoutParens);
+      if (normNoParens.length >= 2) terms.add(normNoParens);
+    }
+
     // Strip trailing % / abs / rel qualifiers for base analyte matching
     // (Never strip "total"/"totais" so fractions like Bilirrubina Total/Direta/Indireta never collapse)
     const strippedQual = norm
@@ -686,7 +696,9 @@ function buildParameterMatchTerms(fieldName: string, fieldLabel: string): string
     const hasOverlap = snapshot.some(
       (t) =>
         normGroup.includes(t) ||
-        normGroup.some((g) => g.length >= 4 && (t.includes(g) || g.includes(t)))
+        normGroup.some(
+          (g) => g.length >= 4 && (t.includes(g) || (t.length >= 4 && g.includes(t)))
+        )
     );
     if (hasOverlap) {
       for (const alias of normGroup) {
@@ -801,7 +813,7 @@ function splitReferenceIntoSegments(raw: string): string[] {
     if (colonLabels && colonLabels.length >= 2) {
       const splitInline = piece
         .replace(
-          /(?<=[0-9%³²µLlgdm),])\s*,?\s+(?!(?:U\/L|UI\/L|m?g\/d?L|g\/L|fL|pg|mEq\/L|mmol\/L|ng\/mL|µg\/dL|ug\/dL|milh[oõ]es(?:\/mm[³3]|\/µL)?)\b)(?=[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\- ]{1,34}:\s*[0-9<>≤≥A-Za-zÀ-ÿ])/gi,
+          /(?<!\b[A-Za-zÀ-ÿ]{1,4}\d{1,2})(?<=[0-9%³²µLlgdm),])\s*,?\s+(?!(?:U\/L|UI\/L|mUI\/L|µUI\/mL|uUI\/mL|m?g\/d?L|g\/L|fL|pg|pg\/mL|mEq\/L|mmol\/L|pmol\/L|nmol\/L|ng\/mL|ng\/dL|µg\/dL|ug\/dL|µg\/mL|ug\/mL|milh[oõ]es(?:\/mm[³3]|\/µL)?)\b)(?=[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9./()\- ]{1,34}:\s*[0-9<>≤≥A-Za-zÀ-ÿ])/gi,
           '\n'
         )
         .split('\n')
@@ -844,7 +856,8 @@ export function resolveSideBySideReference(
   fieldName: string,
   fieldLabel: string,
   referenceSnapshot?: string,
-  matchedReferences?: ExamReference[] | null
+  matchedReferences?: ExamReference[] | null,
+  isMultiParameterPanel = false
 ): string {
   if (isDescriptiveReferenceField(fieldName, fieldLabel)) {
     return '—';
@@ -922,10 +935,10 @@ export function resolveSideBySideReference(
       if (headerMatchesParameter(header, matchTerms)) {
         return isEmptyValue(value) ? '—' : value;
       }
-      if (GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(header))) {
+      if (!isMultiParameterPanel && GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(header))) {
         return isEmptyValue(value) ? '—' : value;
       }
-      // Single line explicitly labeled for a DIFFERENT parameter -> do not leak it
+      // Single line explicitly labeled for a DIFFERENT parameter (or generic species label in a multi-analyte panel) -> do not leak it
       return '—';
     }
     // Guard single-segment fallback without colon so unrelated parameters never leak
@@ -939,14 +952,14 @@ export function resolveSideBySideReference(
       if (headerMatchesParameter(header, matchTerms)) {
         return isEmptyValue(value) ? '—' : value;
       }
-      if (GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(header))) {
+      if (!isMultiParameterPanel && GENERIC_SINGLE_LINE_PREFIXES.has(normalizeReferenceTerm(header))) {
         return isEmptyValue(value) ? '—' : value;
       }
-      if (textMentionsKnownOtherParameter(header, matchTerms)) {
+      if (isMultiParameterPanel || textMentionsKnownOtherParameter(header, matchTerms)) {
         return '—';
       }
     }
-    if (textMentionsKnownOtherParameter(single, matchTerms)) {
+    if (isMultiParameterPanel || textMentionsKnownOtherParameter(single, matchTerms)) {
       return '—';
     }
     return single;
@@ -1095,7 +1108,7 @@ export function enrichReferenceSnapshotWithIndividualExams(
     ];
     const coveredHemoCount = effective
       ? coreHemoChecks.filter(
-          ([k, label]) => resolveSideBySideReference(k, label, effective) !== '—'
+          ([k, label]) => resolveSideBySideReference(k, label, effective, null, true) !== '—'
         ).length
       : 0;
 
@@ -1151,8 +1164,8 @@ export function enrichReferenceSnapshotWithIndividualExams(
           const missingHemoLines: string[] = [];
           for (const fld of hemoFieldChecks) {
             const label = fld.field_label || fld.field_name;
-            if (resolveSideBySideReference(fld.field_name, label, effective) !== '—') continue;
-            const fromHemo = resolveSideBySideReference(fld.field_name, label, hemoText, hemoRefs);
+            if (resolveSideBySideReference(fld.field_name, label, effective, null, true) !== '—') continue;
+            const fromHemo = resolveSideBySideReference(fld.field_name, label, hemoText, hemoRefs, true);
             if (fromHemo && fromHemo !== '—') {
               const line = `${label}: ${fromHemo}`;
               const dedupKey = normalizeLineForDedup(line);
@@ -1181,24 +1194,74 @@ export function enrichReferenceSnapshotWithIndividualExams(
     return effective || baseSnapshot;
   }
 
+  const nonDescriptiveFieldCount = inputFields.filter((fld) => {
+    const nk = normalizeFieldKey(fld.field_name);
+    const nl = fld.field_label ? normalizeFieldKey(fld.field_label) : '';
+    if (
+      MATERIAL_ENTRY_KEYS.has(nk) ||
+      MATERIAL_ENTRY_KEYS.has(nl) ||
+      METHOD_ENTRY_KEYS.has(nk) ||
+      METHOD_ENTRY_KEYS.has(nl)
+    ) {
+      return false;
+    }
+    return !isDescriptiveReferenceField(fld.field_name, fld.field_label || fld.field_name);
+  }).length;
+  const isMultiPanel = nonDescriptiveFieldCount > 1;
+
+  const COMPOSITE_EXAM_NAME_RX =
+    /\b(painel|check[\s-]?up|perfil|triagem|completo|rotina|bateria|combo)\b/i;
+
+  const getIndividualExamNameCandidates = (rawName: string): string[] => {
+    const candidates = new Set<string>();
+    const add = (s: string) => {
+      const n = normalizeReferenceTerm(s);
+      if (n.length >= 2) candidates.add(n);
+      const c = compactAbbreviation(s);
+      if (c.length >= 2) candidates.add(c);
+    };
+    add(rawName);
+    const withoutParens = String(rawName || '').replace(/\([^)]*\)/g, ' ').trim();
+    if (withoutParens) {
+      add(withoutParens);
+      if (withoutParens.includes('/')) {
+        for (const part of withoutParens.split('/')) {
+          add(part);
+        }
+      }
+    }
+    if (rawName.includes('/')) {
+      for (const part of rawName.split('/')) {
+        add(part);
+      }
+    }
+    return Array.from(candidates);
+  };
+
   const appendedLines: string[] = [];
 
   for (const fld of inputFields) {
     const label = fld.field_label || fld.field_name;
     if (isDescriptiveReferenceField(fld.field_name, label)) continue;
 
-    const alreadyResolved = resolveSideBySideReference(fld.field_name, label, effective);
+    const alreadyResolved = resolveSideBySideReference(
+      fld.field_name,
+      label,
+      effective,
+      null,
+      isMultiPanel
+    );
     if (alreadyResolved !== '—') continue;
 
     const matchTerms = buildParameterMatchTerms(fld.field_name, label);
     const matchingExam = allExams.find((ex) => {
       if (ex.id === currentExamId) return false;
-      const normExamName = normalizeReferenceTerm(ex.name);
-      const compactExamName = compactAbbreviation(ex.name);
+      const rawExName = String(ex.name || '').trim();
+      if (!rawExName || COMPOSITE_EXAM_NAME_RX.test(rawExName)) return false;
+      const normExamName = normalizeReferenceTerm(rawExName);
       if (matchTerms.some((t) => hasQualifierConflict(normExamName, t))) return false;
-      return matchTerms.some(
-        (t) => t.length >= 3 && (normExamName === t || compactExamName === t)
-      );
+      const examCandidates = getIndividualExamNameCandidates(rawExName);
+      return matchTerms.some((t) => t.length >= 3 && examCandidates.includes(t));
     });
 
     if (!matchingExam) continue;
@@ -1213,12 +1276,9 @@ export function enrichReferenceSnapshotWithIndividualExams(
     const indivText = buildReferenceSnapshotFromRefs(indivRefs);
     if (!indivText) continue;
 
-    const cleanIndiv = indivText.includes('\n')
-      ? resolveSideBySideReference(fld.field_name, label, indivText, indivRefs)
-      : indivText;
+    const cleanIndiv = resolveSideBySideReference(fld.field_name, label, indivText, indivRefs);
     if (cleanIndiv && cleanIndiv !== '—') {
-      const hasColon = /:/.test(cleanIndiv);
-      const line = hasColon ? cleanIndiv : `${label}: ${cleanIndiv}`;
+      const line = `${label}: ${cleanIndiv}`;
       const dedupKey = normalizeLineForDedup(line);
       if (dedupKey && !seenLines.has(dedupKey)) {
         seenLines.add(dedupKey);
@@ -1603,7 +1663,7 @@ export function renderHemogramaResultHtml(
     '';
 
   const resolveHemoRefHtml = (fieldKey: string, fieldLabel: string): string => {
-    const rawRef = resolveSideBySideReference(fieldKey, fieldLabel, refText, res.matched_references);
+    const rawRef = resolveSideBySideReference(fieldKey, fieldLabel, refText, res.matched_references, true);
     return formatReferenceLinesHtml(rawRef) || '—';
   };
 
@@ -1865,7 +1925,7 @@ export function renderHemogramaResultHtml(
                 const unit = fieldMeta?.unit ? ` ${escapeHtmlText(fieldMeta.unit)}` : '';
                 const sideRefHtml =
                   formatReferenceLinesHtml(
-                    resolveSideBySideReference(k, rawLabel, refText, res.matched_references)
+                    resolveSideBySideReference(k, rawLabel, refText, res.matched_references, true)
                   ) || '—';
                 const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
                 const formattedVal = escapeHtmlText(String(v)).replace(/\r?\n/g, '<br/>');
@@ -1892,6 +1952,150 @@ export function renderHemogramaResultHtml(
   </div>`;
 }
 
+export function classifyAerobiosAnaerobiosField(
+  fieldName: string,
+  fieldLabel?: string
+): 'aerobios' | 'anaerobios' | 'general' {
+  const nk = normalizeFieldKey(fieldName);
+  const nl = normalizeReferenceTerm(fieldLabel || '');
+  if (/^anaerobi(?:os?|o)_/.test(nk) || /\banaerobi[oa]s?\b/.test(nl)) {
+    return 'anaerobios';
+  }
+  if (/^aerobi(?:os?|o)_/.test(nk) || /\baerobi[oa]s?\b/.test(nl)) {
+    return 'aerobios';
+  }
+  return 'general';
+}
+
+function isAerobiosAnaerobiosExam(
+  examCode: string,
+  examName: string,
+  entries: Array<[string, any]>,
+  fields?: ExamInputField[]
+): boolean {
+  const hasPrefixedEntry = entries.some(([k]) => {
+    const fieldMeta = fields?.find((f) => f.field_name === k);
+    const cls = classifyAerobiosAnaerobiosField(k, fieldMeta?.field_label);
+    return cls === 'aerobios' || cls === 'anaerobios';
+  });
+  if (hasPrefixedEntry) return true;
+
+  const code = String(examCode || '').trim().toUpperCase();
+  const normName = normalizeReferenceTerm(examName);
+  if (code === '140' || (normName.includes('aerobio') && normName.includes('anaerobio'))) {
+    return (fields || []).some((f) => {
+      const cls = classifyAerobiosAnaerobiosField(f.field_name, f.field_label);
+      return cls === 'aerobios' || cls === 'anaerobios';
+    });
+  }
+  return false;
+}
+
+function stripCultureSectionPrefix(label: string): string {
+  const cleaned = String(label || '')
+    .replace(/^\s*(?:cultura\s+de\s+)?(?:an)?aer[oó]bi[oa]s?\s*[-–—:]\s*/i, '')
+    .trim();
+  return cleaned || label;
+}
+
+function getCultureValueColor(rawVal: string): string {
+  const norm = normalizeReferenceTerm(rawVal);
+  if (/^sensivel\b/.test(norm)) return '#15803d';
+  if (/^resistente\b/.test(norm)) return '#b91c1c';
+  if (/^intermediari[oa]\b/.test(norm)) return '#b45309';
+  return '#0b2240';
+}
+
+function renderAerobiosAnaerobiosResultHtml(
+  res: ExamResultItem,
+  entries: Array<[string, any]>
+): string {
+  const examCode = res.exam_code || res.exam?.code || '140';
+  const examName = res.exam_name || res.exam?.name || 'Cultura de Aeróbios e Anaeróbios';
+  const section = res.section || res.exam?.section || 'Microbiologia';
+  const fields = res.input_fields || res.exam?.input_fields || [];
+  const { material: materialText, method: metodoText } = resolveExamReportMetadata(res);
+  const metadataFooterHtml = renderMaterialMethodFooterHtml(materialText, metodoText);
+
+  const analyteEntries = entries.filter(([k]) => {
+    const nk = normalizeFieldKey(k);
+    const fieldMeta = fields.find((f) => f.field_name === k);
+    const nl = fieldMeta?.field_label ? normalizeFieldKey(fieldMeta.field_label) : '';
+    return (
+      !MATERIAL_ENTRY_KEYS.has(nk) &&
+      !MATERIAL_ENTRY_KEYS.has(nl) &&
+      !METHOD_ENTRY_KEYS.has(nk) &&
+      !METHOD_ENTRY_KEYS.has(nl)
+    );
+  });
+
+  const aerobiosEntries: Array<[string, any]> = [];
+  const anaerobiosEntries: Array<[string, any]> = [];
+  const generalEntries: Array<[string, any]> = [];
+
+  for (const entry of analyteEntries) {
+    const [k] = entry;
+    const fieldMeta = fields.find((f) => f.field_name === k);
+    const cls = classifyAerobiosAnaerobiosField(k, fieldMeta?.field_label);
+    if (cls === 'aerobios') aerobiosEntries.push(entry);
+    else if (cls === 'anaerobios') anaerobiosEntries.push(entry);
+    else generalEntries.push(entry);
+  }
+
+  const renderSectionBlock = (
+    title: string,
+    accentBg: string,
+    sectionEntries: Array<[string, any]>
+  ): string => {
+    if (sectionEntries.length === 0) return '';
+    const rowsHtml = sectionEntries
+      .map(([k, v], idx) => {
+        const fieldMeta = fields.find((f) => f.field_name === k);
+        const rawLabel = stripCultureSectionPrefix(fieldMeta?.field_label || k);
+        const label = escapeHtmlText(rawLabel);
+        const unit = fieldMeta?.unit ? ` ${escapeHtmlText(fieldMeta.unit)}` : '';
+        const strVal = String(v);
+        const valColor = getCultureValueColor(strVal);
+        const formattedVal = escapeHtmlText(strVal).replace(/\r?\n/g, '<br/>');
+        const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
+        return `<tr style="background:${rowBg};">
+          <td style="padding:7px 10px;width:52%;font-weight:600;color:#0f172a;border:1px solid #cbd5e1;vertical-align:top;">${label}</td>
+          <td style="padding:7px 10px;width:48%;font-weight:800;color:${valColor};border:1px solid #cbd5e1;vertical-align:top;">${formattedVal}${unit}</td>
+        </tr>`;
+      })
+      .join('');
+
+    return `<div data-pdf-keep-together="true" style="break-inside:avoid;page-break-inside:avoid;">
+      <div style="padding:6px 10px;background:${accentBg};color:#ffffff;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;">
+        ${escapeHtmlText(title)}
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-top:0;margin-bottom:0;">
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>`;
+  };
+
+  const blocksHtml = [
+    renderSectionBlock('CULTURA DE AERÓBIOS', '#118a8a', aerobiosEntries),
+    renderSectionBlock('CULTURA DE ANAERÓBIOS', '#0b2240', anaerobiosEntries),
+    renderSectionBlock('OBSERVAÇÕES GERAIS', '#475569', generalEntries),
+  ]
+    .filter(Boolean)
+    .join('');
+
+  return `<div style="margin-bottom:12px;background:#ffffff;border-radius:6px;border:1px solid #cbd5e1;overflow:hidden;">
+    <div style="padding:7px 12px;background:#f0f8f8;border-bottom:1px solid #118a8a;font-weight:700;color:#0b2240;font-size:12px;display:flex;justify-content:space-between;align-items:center;">
+      <span>[${escapeHtmlText(examCode)}] ${escapeHtmlText(examName)}</span>
+      <span style="font-weight:600;color:#118a8a;font-size:10.5px;">${escapeHtmlText(section)}</span>
+    </div>
+    ${
+      blocksHtml ||
+      '<div style="padding:8px 10px;color:#64748b;font-style:italic;font-size:11.5px;">Parâmetros aguardando lançamento técnico</div>'
+    }
+    ${metadataFooterHtml ? `<div style="padding:0 12px 8px 12px;">${metadataFooterHtml}</div>` : ''}
+  </div>`;
+}
+
 export function buildStructuredResultHtml(res: ExamResultItem): string {
   const entries = Object.entries(res.dynamic_content || {}).filter(
     ([k, v]) => !k.startsWith('__') && v !== undefined && v !== null && String(v).trim() !== ''
@@ -1905,6 +2109,11 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
   }
 
   const fields = res.input_fields || res.exam?.input_fields || [];
+
+  if (entries.length > 0 && isAerobiosAnaerobiosExam(examCode, examName, entries, fields)) {
+    return renderAerobiosAnaerobiosResultHtml(res, entries);
+  }
+
   const { material: materialText, method: metodoText } = resolveExamReportMetadata(res);
   const metadataFooterHtml = renderMaterialMethodFooterHtml(materialText, metodoText);
 
@@ -1920,6 +2129,23 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
       !METHOD_ENTRY_KEYS.has(nl)
     );
   });
+
+  const nonDescriptiveFieldCount = (fields.length > 0
+    ? fields.filter((f) => {
+        const nk = normalizeFieldKey(f.field_name);
+        const nl = f.field_label ? normalizeFieldKey(f.field_label) : '';
+        if (
+          MATERIAL_ENTRY_KEYS.has(nk) ||
+          MATERIAL_ENTRY_KEYS.has(nl) ||
+          METHOD_ENTRY_KEYS.has(nk) ||
+          METHOD_ENTRY_KEYS.has(nl)
+        ) {
+          return false;
+        }
+        return !isDescriptiveReferenceField(f.field_name, f.field_label);
+      }).length
+    : analyteEntries.filter(([k]) => !isDescriptiveReferenceField(k, k)).length);
+  const isMultiParameterPanel = nonDescriptiveFieldCount > 1;
 
   const refText =
     res.reference_snapshot ||
@@ -1938,7 +2164,13 @@ export function buildStructuredResultHtml(res: ExamResultItem): string {
             const unit = fieldMeta?.unit ? ` ${escapeHtmlText(fieldMeta.unit)}` : '';
             const sideRefHtml =
               formatReferenceLinesHtml(
-                resolveSideBySideReference(k, rawLabel, refText, res.matched_references)
+                resolveSideBySideReference(
+                  k,
+                  rawLabel,
+                  refText,
+                  res.matched_references,
+                  isMultiParameterPanel
+                )
               ) || '—';
             const rowBg = idx % 2 === 1 ? '#f8fbfb' : '#ffffff';
             const formattedVal = escapeHtmlText(String(v)).replace(/\r?\n/g, '<br/>');
