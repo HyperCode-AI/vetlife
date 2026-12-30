@@ -12,7 +12,11 @@ import { NotFoundError, ValidationError } from '../../domain/errors/AppError';
 import { IVetLifeRepository } from '../../domain/repositories/IVetLifeRepository';
 import { PricingService } from '../../domain/services/PricingService';
 import { ReferenceResolverService } from '../../domain/services/ReferenceResolverService';
-import { buildOrderPdfBuffer, uploadPdfToVercelBlob } from '../../utils/pdfStorage';
+import {
+  buildOrderPdfBuffer,
+  uploadAttachmentToStorage,
+  uploadPdfToVercelBlob,
+} from '../../utils/pdfStorage';
 
 export class OrderAndRoutineUseCases {
   private readonly pricingService = new PricingService();
@@ -128,6 +132,8 @@ export class OrderAndRoutineUseCases {
     vet_id?: string;
     patient_id?: string;
     search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<Order[]> {
     return this.repo.listOrders(filters);
   }
@@ -451,17 +457,33 @@ export class OrderAndRoutineUseCases {
 
     let normalizedAttachments: ReportAttachment[] | undefined;
     if (input.attachments) {
-      normalizedAttachments = input.attachments.map((att) => ({
-        id: att.id || `att-${randomUUID().slice(0, 8)}`,
-        name: att.name || 'Exame_Complementar.pdf',
-        type: att.type || 'pdf',
-        url:
-          att.url ||
-          `https://vetlifelab.com.br/laudos/anexos/${order.protocol_code}-${
-            att.name || 'anexo.pdf'
-          }`,
-        uploaded_at: att.uploaded_at || new Date().toISOString(),
-      }));
+      normalizedAttachments = await Promise.all(
+        input.attachments.map(async (att) => {
+          const baseAtt: ReportAttachment = {
+            id: att.id || `att-${randomUUID().slice(0, 8)}`,
+            name: att.name || 'Exame_Complementar.pdf',
+            type: att.type || 'pdf',
+            url:
+              att.url ||
+              `https://vetlifelab.com.br/laudos/anexos/${order.protocol_code}-${
+                att.name || 'anexo.pdf'
+              }`,
+            uploaded_at: att.uploaded_at || new Date().toISOString(),
+          };
+          const offloaded = await uploadAttachmentToStorage(
+            order.protocol_code,
+            resultId,
+            baseAtt
+          );
+          return {
+            id: offloaded.id,
+            name: offloaded.name,
+            type: offloaded.type,
+            url: offloaded.url,
+            uploaded_at: offloaded.uploaded_at,
+          };
+        })
+      );
     }
 
     await this.repo.updateExamResult(order.id, resultId, {

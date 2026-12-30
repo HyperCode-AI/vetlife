@@ -1,5 +1,7 @@
+import { randomUUID } from 'crypto';
 import zlib from 'zlib';
 import { Invoice, Order, Quote, ReportTemplate, SampleLabel, Signature } from '../domain/entities';
+import { getSupabaseClient } from '../infrastructure/database/supabaseClient';
 import {
   buildDualCultureSections,
   buildHemogramaAndExtraSections,
@@ -1995,6 +1997,146 @@ export async function uploadPdfToVercelBlob(
 export function getLocalPdfBuffer(pathname: string): Buffer | null {
   const cleanPath = pathname.replace(/^\/+/, '');
   return localPdfStore.get(cleanPath) || null;
+}
+
+export function getContentTypeForStoragePath(pathname: string): string {
+  const lower = String(pathname || '').trim().toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  return 'application/octet-stream';
+}
+
+function resolveAttachmentExtension(mime: string, fileName?: string): string {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('png')) return 'png';
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('pdf')) return 'pdf';
+  const extMatch = String(fileName || '').toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+  if (extMatch && ['pdf', 'png', 'jpg', 'jpeg', 'webp'].includes(extMatch[1])) {
+    return extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1];
+  }
+  return 'pdf';
+}
+
+/**
+ * Onda 2: Offload automático de anexos base64 (`data:<mime>;base64,...`) para
+ * Vercel Blob (quando BLOB_READ_WRITE_TOKEN estiver configurado) ou Supabase Storage
+ * (bucket `laudos`, caminho `anexos/{protocol}/{resultId}/{uuid}.{ext}`), retornando
+ * URL leve e mantendo fallback seguro para o próprio data URL em ambientes locais/testes.
+ */
+export async function uploadAttachmentToStorage<
+  T extends { id?: string; name?: string; type?: string; url?: string; data_url?: string }
+>(
+  orderProtocol: string,
+  resultId: string,
+  attachment: T,
+  fallbackOrigin = 'https://vetlifelab.com.br'
+): Promise<T & { url: string; storage?: 'vercel-blob' | 'supabase-storage' | 'inline-data-url' }> {
+  const rawUrl = String(attachment?.url || attachment?.data_url || '').trim();
+  const dataUrlMatch = rawUrl.match(/^data:([^;,\s]+);base64,([\s\S]+)$/i);
+  if (!dataUrlMatch) {
+    return { ...attachment, url: rawUrl };
+  }
+
+  const mime = dataUrlMatch[1].trim().toLowerCase();
+  const base64Payload = dataUrlMatch[2].replace(/\s+/g, '');
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(base64Payload, 'base64');
+  } catch {
+    return { ...attachment, url: rawUrl, storage: 'inline-data-url' };
+  }
+  if (!buf.length) {
+    return { ...attachment, url: rawUrl, storage: 'inline-data-url' };
+  }
+
+  const safeProtocol = String(orderProtocol || 'VET').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeResultId = String(resultId || 'res').replace(/[^a-zA-Z0-9_-]/g, '');
+  const ext = resolveAttachmentExtension(mime, attachment?.name);
+  const cleanPath = `anexos/${safeProtocol}/${safeResultId}/${randomUUID()}.${ext}`;
+
+  // 1. Vercel Blob Storage (preferencial em produção)
+  const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+  if (blobToken) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`https://blob.vercel-storage.com/${encodeURI(cleanPath)}`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${blobToken}`,
+          'x-api-version': '7',
+          'x-content-type': mime,
+          'x-add-random-suffix': '0',
+          'x-allow-overwrite': '1',
+          'x-cache-control-max-age': '31536000',
+        },
+        body: new Uint8Array(buf),
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { url?: string };
+        if (data?.url) {
+          const out: any = { ...attachment, url: data.url, storage: 'vercel-blob' };
+          delete out.data_url;
+          return out;
+        }
+      }
+    } catch {
+      // tenta Supabase Storage abaixo
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 2. Supabase Storage (bucket `laudos`)
+  const sb = getSupabaseClient();
+  if (sb) {
+    try {
+      const { error } = await sb.storage.from('laudos').upload(cleanPath, buf, {
+        contentType: mime,
+        upsert: true,
+      });
+      if (!error) {
+        localPdfStore.set(cleanPath, buf);
+        const origin = fallbackOrigin.replace(/\/+$/, '');
+        const out: any = {
+          ...attachment,
+          url: `${origin}/api/v1/public/pdfs?path=${encodeURIComponent(cleanPath)}`,
+          storage: 'supabase-storage',
+        };
+        delete out.data_url;
+        return out;
+      }
+    } catch {
+      // fallback seguro abaixo
+    }
+  }
+
+  // 3. Fallback seguro em ambiente local/testes (preserva data URL sem perder o anexo)
+  return { ...attachment, url: rawUrl, storage: 'inline-data-url' };
+}
+
+export async function downloadAttachmentFromStorage(pathname: string): Promise<Buffer | null> {
+  const cleanPath = pathname.replace(/^\/+/, '');
+  const cached = localPdfStore.get(cleanPath);
+  if (cached) return cached;
+
+  const sb = getSupabaseClient();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb.storage.from('laudos').download(cleanPath);
+    if (error || !data) return null;
+    const arr = await data.arrayBuffer();
+    const buf = Buffer.from(arr);
+    localPdfStore.set(cleanPath, buf);
+    return buf;
+  } catch {
+    return null;
+  }
 }
 
 /**

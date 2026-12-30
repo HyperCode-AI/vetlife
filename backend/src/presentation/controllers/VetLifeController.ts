@@ -14,6 +14,8 @@ import {
   buildBillingReportPdfBuffer,
   buildOrderPdfBuffer,
   buildThermalLabelsPdfBuffer,
+  downloadAttachmentFromStorage,
+  getContentTypeForStoragePath,
   getLocalPdfBuffer,
   uploadPdfToVercelBlob,
 } from '../../utils/pdfStorage';
@@ -906,11 +908,21 @@ export class VetLifeController {
     next: NextFunction
   ): Promise<void> => {
     try {
+      const parsedLimit =
+        req.query.limit !== undefined && String(req.query.limit).trim() !== ''
+          ? Number(req.query.limit)
+          : undefined;
+      const parsedOffset =
+        req.query.offset !== undefined && String(req.query.offset).trim() !== ''
+          ? Number(req.query.offset)
+          : undefined;
       const orders = await this.orderUseCases.listOrders({
         status: (req.query.status as string) || undefined,
         vet_id: (req.query.vet_id as string) || undefined,
         patient_id: (req.query.patient_id as string) || undefined,
         search: (req.query.search as string) || undefined,
+        limit: Number.isFinite(parsedLimit) && (parsedLimit as number) > 0 ? parsedLimit : undefined,
+        offset: Number.isFinite(parsedOffset) && (parsedOffset as number) >= 0 ? parsedOffset : undefined,
       });
       const role = req.authUser?.role;
       res.json({
@@ -1117,8 +1129,18 @@ export class VetLifeController {
     req: Request,
     res: Response
   ): Promise<void> => {
-    const rawPath = String(req.query.path || '');
+    const rawPath = String(req.query.path || '').trim().replace(/^\/+/, '');
+    if (!rawPath || rawPath.includes('..') || rawPath.includes('\\')) {
+      res.status(400).json({ success: false, message: 'Caminho de arquivo inválido.' });
+      return;
+    }
+
     let buffer = getLocalPdfBuffer(rawPath);
+
+    // Onda 2: Suporte para servir anexos sob `anexos/...` (PDF/PNG/JPG/WEBP) do Supabase Storage / cache
+    if (!buffer && rawPath.toLowerCase().startsWith('anexos/')) {
+      buffer = await downloadAttachmentFromStorage(rawPath);
+    }
 
     // Fallback stateless (Vercel Serverless): regenera o PDF direto do banco pelo protocolo
     if (!buffer && rawPath) {
@@ -1127,7 +1149,10 @@ export class VetLifeController {
         const protocolCode = decodeURIComponent(protocolMatch[1]);
         const fileSlug = decodeURIComponent(protocolMatch[2]);
         try {
-          const order = await this.repo.findOrderByProtocolCode(protocolCode);
+          const [order, activeSignatures] = await Promise.all([
+            this.repo.findOrderByProtocolCode(protocolCode),
+            this.repo.listSignatures(true).catch(() => []),
+          ]);
           if (order) {
             let singleResultId: string | undefined;
             let matchedResult: NonNullable<typeof order.results>[number] | undefined;
@@ -1138,7 +1163,10 @@ export class VetLifeController {
               singleResultId = matchedResult?.id;
             }
             let resolvedTemplate = order.template || null;
-            if (matchedResult?.exam?.reference_template_id) {
+            if (
+              matchedResult?.exam?.reference_template_id &&
+              matchedResult.exam.reference_template_id !== resolvedTemplate?.id
+            ) {
               const linkedTpl = await this.repo
                 .findReportTemplateById(matchedResult.exam.reference_template_id)
                 .catch(() => null);
@@ -1147,7 +1175,6 @@ export class VetLifeController {
             if (!resolvedTemplate) {
               resolvedTemplate = await this.repo.getDefaultReportTemplate().catch(() => null);
             }
-            const activeSignatures = await this.repo.listSignatures(true);
             buffer = buildOrderPdfBuffer(order, singleResultId, activeSignatures, resolvedTemplate);
           }
         } catch {
@@ -1157,12 +1184,18 @@ export class VetLifeController {
     }
 
     if (!buffer) {
-      res.status(404).json({ success: false, message: 'Arquivo PDF não encontrado.' });
+      res.status(404).json({ success: false, message: 'Arquivo não encontrado.' });
       return;
     }
     const fileName = rawPath.split('/').pop() || 'laudo-vetlife.pdf';
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+    const contentType = getContentTypeForStoragePath(rawPath);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader(
+      'Cache-Control',
+      rawPath.toLowerCase().startsWith('anexos/')
+        ? 'public, max-age=86400'
+        : 'public, max-age=0, must-revalidate'
+    );
     res.setHeader(
       'Content-Disposition',
       `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="${fileName}"`
@@ -1228,8 +1261,10 @@ export class VetLifeController {
     next: NextFunction
   ): Promise<void> => {
     try {
-      const exams = await this.examUseCases.listExams();
-      const tables = await this.priceTableUseCases.listPriceTables();
+      const [exams, tables] = await Promise.all([
+        this.examUseCases.listExams(),
+        this.priceTableUseCases.listPriceTables(),
+      ]);
       const today = new Date().toISOString().slice(0, 10);
       const activeTable =
         tables.find(

@@ -35,12 +35,32 @@ import { getSupabaseClient } from '../database/supabaseClient';
  * demo environments, and integration tests.
  */
 export class HybridVetLifeRepository implements IVetLifeRepository {
-  private state: SeedDatabaseState;
+  private static readonly CATALOG_CACHE_TTL_MS = 45_000;
+  private _state: SeedDatabaseState | null = null;
   private referenceResolver = new ReferenceResolverService();
   private reportRenderer = new ReportRendererService();
+  private catalogCache: {
+    exams?: { data: Exam[]; expiresAt: number };
+    priceTables?: { data: PriceTable[]; expiresAt: number };
+    reportTemplates?: { data: ReportTemplate[]; expiresAt: number };
+    signatures?: { data: Signature[]; expiresAt: number };
+  } = {};
 
-  constructor() {
-    this.state = createInitialSeedState();
+  private get state(): SeedDatabaseState {
+    if (!this._state) {
+      this._state = createInitialSeedState();
+    }
+    return this._state;
+  }
+
+  public invalidateCatalogCache(
+    key?: 'exams' | 'priceTables' | 'reportTemplates' | 'signatures'
+  ): void {
+    if (!key) {
+      this.catalogCache = {};
+      return;
+    }
+    delete this.catalogCache[key];
   }
 
   public getStorageMode(): 'supabase' | 'in-memory-seeded' {
@@ -88,10 +108,10 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     if (sb) {
       const { data, error } = await sb
         .from('users')
-        .select('*')
+        .select('id, name, email, role, is_active, created_at')
         .order('created_at', { ascending: true });
       if (error) throw new Error(error.message);
-      return (data || []) as User[];
+      return (data || []) as unknown as User[];
     }
     return [...this.state.users];
   }
@@ -330,7 +350,13 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async listExams(): Promise<Exam[]> {
+    const now = Date.now();
+    if (this.catalogCache.exams && this.catalogCache.exams.expiresAt > now) {
+      return this.catalogCache.exams.data;
+    }
+
     const sb = getSupabaseClient();
+    let result: Exam[];
     if (sb) {
       const [
         { data: examsData, error },
@@ -371,7 +397,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         }
       }
 
-      return (examsData || []).map((row: Record<string, unknown>) => {
+      result = (examsData || []).map((row: Record<string, unknown>) => {
         const base = row as unknown as Exam;
         const dbPrice = priceMap.get(base.id);
         const fields = Array.isArray(row.exam_input_fields)
@@ -387,8 +413,14 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           input_fields: fields,
         });
       });
+    } else {
+      result = this.state.exams.map((e) => this.enrichExam(e));
     }
-    return this.state.exams.map((e) => this.enrichExam(e));
+    this.catalogCache.exams = {
+      data: result,
+      expiresAt: Date.now() + HybridVetLifeRepository.CATALOG_CACHE_TTL_MS,
+    };
+    return result;
   }
 
   private async saveExamLabelTemplates(
@@ -439,6 +471,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async createExam(data: Omit<Exam, 'id' | 'created_at'>): Promise<Exam> {
+    this.invalidateCatalogCache('exams');
     const deliveryDays = Number(data.delivery_days ?? 1);
     const resolvedPrice = Number(data.price ?? data.base_price ?? 70);
     const initialTemplates =
@@ -555,6 +588,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async updateExam(id: string, data: Partial<Exam>): Promise<Exam> {
+    this.invalidateCatalogCache('exams');
     const incomingTemplates =
       data.label_templates && data.label_templates.length > 0
         ? data.label_templates
@@ -757,6 +791,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async deleteExam(id: string): Promise<void> {
+    this.invalidateCatalogCache('exams');
     const sb = getSupabaseClient();
     if (sb) {
       const { data: existing } = await sb.from('exams').select('id').eq('id', id).maybeSingle();
@@ -847,6 +882,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     examId: string,
     field: Omit<ExamInputField, 'id' | 'exam_id'>
   ): Promise<ExamInputField> {
+    this.invalidateCatalogCache('exams');
     const exam = await this.findExamById(examId);
     if (!exam) {
       throw new NotFoundError(`Exame '${examId}' não encontrado.`);
@@ -873,14 +909,17 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         .select('*')
         .single();
       if (error) throw new Error(error.message);
+      this.invalidateCatalogCache('exams');
       return inserted as ExamInputField;
     }
 
     this.state.examInputFields.push(newField);
+    this.invalidateCatalogCache('exams');
     return newField;
   }
 
   public async deleteExamInputField(examId: string, fieldId: string): Promise<void> {
+    this.invalidateCatalogCache('exams');
     const sb = getSupabaseClient();
     if (sb) {
       const { error } = await sb
@@ -920,7 +959,13 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async listPriceTables(): Promise<PriceTable[]> {
+    const now = Date.now();
+    if (this.catalogCache.priceTables && this.catalogCache.priceTables.expiresAt > now) {
+      return this.catalogCache.priceTables.data;
+    }
+
     const sb = getSupabaseClient();
+    let result: PriceTable[];
     if (sb) {
       const [{ data: tables }, { data: prices }, { data: exams }] = await Promise.all([
         sb.from('price_tables').select('*').order('created_at', { ascending: false }),
@@ -929,7 +974,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       ]);
       if (tables) {
         const examMap = new Map((exams || []).map((e: any) => [e.id, e]));
-        return (tables as PriceTable[]).map((pt) => ({
+        result = (tables as PriceTable[]).map((pt) => ({
           ...pt,
           prices: ((prices || []) as ExamPrice[])
             .filter((p) => p.price_table_id === pt.id)
@@ -940,9 +985,17 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
               exam_name: examMap.get(p.exam_id)?.name,
             })),
         }));
+      } else {
+        result = this.state.priceTables.map((pt) => this.enrichPriceTable(pt));
       }
+    } else {
+      result = this.state.priceTables.map((pt) => this.enrichPriceTable(pt));
     }
-    return this.state.priceTables.map((pt) => this.enrichPriceTable(pt));
+    this.catalogCache.priceTables = {
+      data: result,
+      expiresAt: Date.now() + HybridVetLifeRepository.CATALOG_CACHE_TTL_MS,
+    };
+    return result;
   }
 
   public async findPriceTableById(id: string): Promise<PriceTable | null> {
@@ -959,6 +1012,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     data: Omit<PriceTable, 'id' | 'created_at' | 'prices'>,
     prices: Array<{ exam_id: string; price: number }>
   ): Promise<PriceTable> {
+    this.invalidateCatalogCache('priceTables');
+    this.invalidateCatalogCache('exams');
     const newTable: PriceTable = {
       id: randomUUID(),
       name: data.name.trim(),
@@ -1023,6 +1078,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     data: Partial<Omit<PriceTable, 'id' | 'created_at' | 'prices'>>,
     prices?: Array<{ exam_id: string; price: number }>
   ): Promise<PriceTable> {
+    this.invalidateCatalogCache('priceTables');
+    this.invalidateCatalogCache('exams');
     const sb = getSupabaseClient();
     if (sb) {
       const { data: existing } = await sb.from('price_tables').select('*').eq('id', id).maybeSingle();
@@ -1089,6 +1146,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async deletePriceTable(id: string): Promise<void> {
+    this.invalidateCatalogCache('priceTables');
+    this.invalidateCatalogCache('exams');
     const sb = getSupabaseClient();
     if (sb) {
       const { data: existing } = await sb.from('price_tables').select('id').eq('id', id).maybeSingle();
@@ -1289,17 +1348,31 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async listReportTemplates(): Promise<ReportTemplate[]> {
+    const now = Date.now();
+    if (this.catalogCache.reportTemplates && this.catalogCache.reportTemplates.expiresAt > now) {
+      return this.catalogCache.reportTemplates.data;
+    }
+
     const sb = getSupabaseClient();
+    let result: ReportTemplate[];
     if (sb) {
       const { data } = await sb
         .from('report_templates')
         .select('*')
         .order('created_at', { ascending: true });
       if (data && data.length > 0) {
-        return (data as ReportTemplate[]).map((t) => this.normalizeLoadedTemplate(t));
+        result = (data as ReportTemplate[]).map((t) => this.normalizeLoadedTemplate(t));
+      } else {
+        result = this.state.reportTemplates.map((t) => this.normalizeLoadedTemplate(t));
       }
+    } else {
+      result = this.state.reportTemplates.map((t) => this.normalizeLoadedTemplate(t));
     }
-    return this.state.reportTemplates.map((t) => this.normalizeLoadedTemplate(t));
+    this.catalogCache.reportTemplates = {
+      data: result,
+      expiresAt: Date.now() + HybridVetLifeRepository.CATALOG_CACHE_TTL_MS,
+    };
+    return result;
   }
 
   public async findReportTemplateById(id: string): Promise<ReportTemplate | null> {
@@ -1320,6 +1393,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   public async createReportTemplate(
     data: Omit<ReportTemplate, 'id' | 'created_at'>
   ): Promise<ReportTemplate> {
+    this.invalidateCatalogCache('reportTemplates');
     const dynamicTags =
       data.dynamic_tags && data.dynamic_tags.length > 0
         ? data.dynamic_tags
@@ -1383,6 +1457,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     id: string,
     data: Partial<Omit<ReportTemplate, 'id' | 'created_at'>>
   ): Promise<ReportTemplate> {
+    this.invalidateCatalogCache('reportTemplates');
     const sb = getSupabaseClient();
     if (sb) {
       const { data: existing } = await sb.from('report_templates').select('id').eq('id', id).maybeSingle();
@@ -1430,6 +1505,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async deleteReportTemplate(id: string): Promise<void> {
+    this.invalidateCatalogCache('reportTemplates');
     const sb = getSupabaseClient();
     if (sb) {
       const { data: existing } = await sb.from('report_templates').select('id').eq('id', id).maybeSingle();
@@ -1579,7 +1655,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     if (sb) {
       const { data, error } = await sb
         .from('vets')
-        .select('*')
+        .select('id, name, crmv, email, phone, clinic_name, address, created_at')
         .order('created_at', { ascending: false });
       if (!error && data) return data as Vet[];
     }
@@ -1817,41 +1893,95 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     vet_id?: string;
     patient_id?: string;
     search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<Order[]> {
     const sb = getSupabaseClient();
+    const hasSearch = Boolean(filters?.search && filters.search.trim());
+    const limit =
+      typeof filters?.limit === 'number' && Number.isFinite(filters.limit) && filters.limit > 0
+        ? Math.floor(filters.limit)
+        : undefined;
+    const offset =
+      typeof filters?.offset === 'number' && Number.isFinite(filters.offset) && filters.offset >= 0
+        ? Math.floor(filters.offset)
+        : 0;
+
     let orders: Order[];
+    let paginatedInSql = false;
     if (sb) {
-      // Listagem leve: NUNCA fazer select('*') em exam_results (coluna `attachments` tem ~8MB+ de base64)
-      // nem selecionar `rich_report_html` (coluna ausente em produção -> HTTP 400).
-      // Também embutimos apenas um resumo leve de `exam` (sem `input_fields`, `prices`, `label_templates`,
-      // `default_report_html`) e `matched_references: []` para manter GET /api/v1/orders bem abaixo de 4,5 MB
-      // da Vercel Serverless. O objeto completo é hidratado sob demanda em findOrderById / hydrateSingleSupabaseOrder.
+      // Listagem leve: NUNCA selecionar `attachments` nem `rich_report_html` em lote,
+      // empurra filtros `status`/`vet_id`/`patient_id` e paginação opcional ao Postgres,
+      // e embute apenas resumo leve de `exam` + `matched_references: []`.
       const lightweightResultCols =
         'id, order_id, exam_id, applied_price, dynamic_content, reference_snapshot, pdf_url, released_at, released_by';
 
+      let ordersQuery = sb
+        .from('orders')
+        .select('*')
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false });
+      if (filters?.status) ordersQuery = ordersQuery.eq('status', filters.status);
+      if (filters?.vet_id) ordersQuery = ordersQuery.eq('vet_id', filters.vet_id);
+      if (filters?.patient_id) ordersQuery = ordersQuery.eq('patient_id', filters.patient_id);
+      if (limit !== undefined && !hasSearch) {
+        ordersQuery = ordersQuery.range(offset, offset + limit - 1);
+        paginatedInSql = true;
+      }
+
       const [
         { data: rawOrders, error: ordersErr },
-        { data: rawResults, error: resultsErr },
-        { data: rawPatients },
-        { data: rawVets },
         exams,
         { data: rawPriceTables },
       ] = await Promise.all([
-        sb.from('orders').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
-        sb.from('exam_results').select(lightweightResultCols),
-        sb.from('patients').select('*'),
-        sb.from('vets').select('*'),
+        ordersQuery,
         this.listExams(),
         sb.from('price_tables').select('id, name'),
       ]);
 
       if (ordersErr) throw new Error(ordersErr.message);
-      if (resultsErr) throw new Error(resultsErr.message);
+
+      const orderRows = (rawOrders || []) as Order[];
+      const orderIds = orderRows.map((o) => o.id);
+      const patientIds = Array.from(new Set(orderRows.map((o) => o.patient_id).filter(Boolean)));
+      const vetIds = Array.from(new Set(orderRows.map((o) => o.vet_id).filter(Boolean)));
+
+      const fetchChunked = async <T>(
+        table: string,
+        cols: string,
+        colName: string,
+        ids: string[]
+      ): Promise<T[]> => {
+        if (ids.length === 0) return [];
+        const chunks: string[][] = [];
+        for (let i = 0; i < ids.length; i += 150) {
+          chunks.push(ids.slice(i, i + 150));
+        }
+        const pages = await Promise.all(
+          chunks.map(async (chunk) => {
+            const { data, error } = await sb.from(table).select(cols).in(colName, chunk);
+            if (error) throw new Error(error.message);
+            return (data || []) as T[];
+          })
+        );
+        return pages.flat();
+      };
+
+      const [rawResults, rawPatients, rawVets] = await Promise.all([
+        fetchChunked<ExamResult>('exam_results', lightweightResultCols, 'order_id', orderIds),
+        fetchChunked<Patient>('patients', '*', 'id', patientIds),
+        fetchChunked<Vet>(
+          'vets',
+          'id, name, crmv, email, phone, clinic_name, address, created_at',
+          'id',
+          vetIds
+        ),
+      ]);
 
       const patMap = new Map(
-        (rawPatients || []).map((p: any) => [p.id, this.referenceResolver.enrichPatientWithAge(p as Patient)])
+        rawPatients.map((p: any) => [p.id, this.referenceResolver.enrichPatientWithAge(p as Patient)])
       );
-      const vetMap = new Map((rawVets || []).map((v: any) => [v.id, v as Vet]));
+      const vetMap = new Map(rawVets.map((v: any) => [v.id, v as Vet]));
       const slimExamMap = new Map<string, Exam>(
         exams.map((e) => [
           e.id,
@@ -1876,13 +2006,13 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       const ptMap = new Map((rawPriceTables || []).map((pt: any) => [pt.id, pt]));
 
       const resultsByOrderId = new Map<string, ExamResult[]>();
-      for (const r of (rawResults || []) as ExamResult[]) {
+      for (const r of rawResults) {
         const list = resultsByOrderId.get(r.order_id);
         if (list) list.push(r);
         else resultsByOrderId.set(r.order_id, [r]);
       }
 
-      orders = ((rawOrders || []) as Order[]).map((ord) => {
+      orders = orderRows.map((ord) => {
         const patient = patMap.get(ord.patient_id);
         const vet = vetMap.get(ord.vet_id);
         const pt = ord.price_table_id ? ptMap.get(ord.price_table_id) : undefined;
@@ -1928,8 +2058,8 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     if (filters?.patient_id) {
       orders = orders.filter((o) => o.patient_id === filters.patient_id);
     }
-    if (filters?.search) {
-      const q = filters.search.trim().toLowerCase();
+    if (hasSearch) {
+      const q = filters!.search!.trim().toLowerCase();
       orders = orders.filter(
         (o) =>
           o.protocol_code.toLowerCase().includes(q) ||
@@ -1937,6 +2067,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           (o.patient?.tutor_name || '').toLowerCase().includes(q) ||
           (o.vet?.name || '').toLowerCase().includes(q)
       );
+    }
+    if (limit !== undefined && !paginatedInSql) {
+      orders = orders.slice(offset, offset + limit);
     }
 
     return orders;
@@ -2095,7 +2228,11 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     const sb = getSupabaseClient();
     let codes: string[] = [];
     if (sb) {
-      const { data, error } = await sb.from('orders').select('protocol_code');
+      const { data, error } = await sb
+        .from('orders')
+        .select('protocol_code')
+        .order('protocol_code', { ascending: false })
+        .limit(50);
       if (error) throw new Error(error.message);
       codes = (data || []).map((row: any) => String(row?.protocol_code || ''));
     } else {
@@ -2106,7 +2243,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       const m = code.match(/(\d+)$/);
       const num = m ? Number(m[1]) : 0;
       return num > max ? num : max;
-    }, codes.length);
+    }, 0);
 
     return `VET-2026-${String(maxSeq + 1).padStart(4, '0')}`;
   }
@@ -2698,21 +2835,49 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
 
   public async listInvoices(filters?: { vet_id?: string; status?: string }): Promise<Invoice[]> {
     const sb = getSupabaseClient();
-    const allOrders = await this.listOrders(filters?.vet_id ? { vet_id: filters.vet_id } : undefined);
-    const allVets = await this.listVets();
-    const vetMap = new Map(allVets.map((v) => [v.id, v]));
 
     if (sb) {
-      let query = sb.from('invoices').select('*').order('created_at', { ascending: false });
-      if (filters?.vet_id) query = query.eq('vet_id', filters.vet_id);
-      if (filters?.status && filters.status !== 'todos') query = query.eq('status', filters.status);
-      const { data, error } = await query;
-      if (error) throw new Error(error.message);
+      let invQuery = sb.from('invoices').select('*').order('created_at', { ascending: false });
+      if (filters?.vet_id) invQuery = invQuery.eq('vet_id', filters.vet_id);
+      if (filters?.status && filters.status !== 'todos') invQuery = invQuery.eq('status', filters.status);
 
-      return ((data || []) as Invoice[]).map((inv) => {
-        const linkedOrders = allOrders.filter((o) => o.invoice_id === inv.id);
-        return this.normalizeInvoiceRow(inv, linkedOrders, vetMap);
-      });
+      let ordQuery = sb
+        .from('orders')
+        .select('id, protocol_code, patient_id, vet_id, total_amount, status, invoice_id, payment_status, created_at')
+        .not('invoice_id', 'is', null)
+        .is('deleted_at', null);
+      if (filters?.vet_id) ordQuery = ordQuery.eq('vet_id', filters.vet_id);
+
+      const [{ data: invData, error: invErr }, { data: ordData, error: ordErr }, allVets] =
+        await Promise.all([invQuery, ordQuery, this.listVets()]);
+      if (invErr) throw new Error(invErr.message);
+      if (ordErr) throw new Error(ordErr.message);
+
+      const vetMap = new Map(allVets.map((v) => [v.id, v]));
+      const ordersByInvId = new Map<string, Order[]>();
+      for (const o of (ordData || []) as Order[]) {
+        if (!o.invoice_id) continue;
+        const list = ordersByInvId.get(o.invoice_id);
+        if (list) list.push(o);
+        else ordersByInvId.set(o.invoice_id, [o]);
+      }
+
+      return ((invData || []) as Invoice[]).map((inv) =>
+        this.normalizeInvoiceRow(inv, ordersByInvId.get(inv.id) || [], vetMap)
+      );
+    }
+
+    const allVets = await this.listVets();
+    const vetMap = new Map(allVets.map((v) => [v.id, v]));
+    const activeOrders = this.state.orders.filter(
+      (o) => !o.deleted_at && Boolean(o.invoice_id) && (!filters?.vet_id || o.vet_id === filters.vet_id)
+    );
+    const ordersByInvId = new Map<string, Order[]>();
+    for (const o of activeOrders) {
+      if (!o.invoice_id) continue;
+      const list = ordersByInvId.get(o.invoice_id);
+      if (list) list.push(o);
+      else ordersByInvId.set(o.invoice_id, [o]);
     }
 
     let list = [...(this.state.invoices || [])];
@@ -2721,15 +2886,47 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
 
     return list
       .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
-      .map((inv) => {
-        const linkedOrders = allOrders.filter((o) => o.invoice_id === inv.id);
-        return this.normalizeInvoiceRow(inv, linkedOrders, vetMap);
-      });
+      .map((inv) => this.normalizeInvoiceRow(inv, ordersByInvId.get(inv.id) || [], vetMap));
   }
 
   public async findInvoiceById(id: string): Promise<Invoice | null> {
-    const list = await this.listInvoices();
-    return list.find((inv) => inv.id === id) || null;
+    const sb = getSupabaseClient();
+    if (sb) {
+      const { data: invData, error: invErr } = await sb
+        .from('invoices')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+      if (invErr) throw new Error(invErr.message);
+      if (!invData) return null;
+
+      const inv = invData as Invoice;
+      const [{ data: ordData, error: ordErr }, { data: vetData }] = await Promise.all([
+        sb
+          .from('orders')
+          .select('id, protocol_code, patient_id, vet_id, total_amount, status, invoice_id, payment_status, created_at')
+          .eq('invoice_id', id)
+          .is('deleted_at', null),
+        sb
+          .from('vets')
+          .select('id, name, crmv, email, phone, clinic_name, address, created_at')
+          .eq('id', inv.vet_id)
+          .maybeSingle(),
+      ]);
+      if (ordErr) throw new Error(ordErr.message);
+
+      const vetMap = new Map<string, Vet>();
+      if (vetData) vetMap.set((vetData as Vet).id, vetData as Vet);
+      return this.normalizeInvoiceRow(inv, (ordData || []) as Order[], vetMap);
+    }
+
+    const found = (this.state.invoices || []).find((inv) => inv.id === id);
+    if (!found) return null;
+    const linkedOrders = this.state.orders.filter((o) => !o.deleted_at && o.invoice_id === id);
+    const vet = this.state.vets.find((v) => v.id === found.vet_id);
+    const vetMap = new Map<string, Vet>();
+    if (vet) vetMap.set(vet.id, vet);
+    return this.normalizeInvoiceRow(found, linkedOrders, vetMap);
   }
 
   public async createInvoice(data: {
@@ -2852,8 +3049,15 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       );
     }
 
-    const enriched = await this.findInvoiceById(invoiceRow.id);
-    return enriched || invoiceRow;
+    const updatedOrders: Order[] = targetOrders.map((o) => ({
+      ...o,
+      invoice_id: invoiceRow.id,
+      payment_status: orderPaymentStatus as Order['payment_status'],
+    }));
+    const vet = await this.findVetById(data.vet_id);
+    const vetMap = new Map<string, Vet>();
+    if (vet) vetMap.set(vet.id, vet);
+    return this.normalizeInvoiceRow(invoiceRow, updatedOrders, vetMap);
   }
 
   public async updateInvoiceBoleto(
@@ -2881,9 +3085,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       );
     }
 
-    const refreshed = await this.findInvoiceById(invoiceId);
-    if (!refreshed) throw new NotFoundError(`Fatura '${invoiceId}' não encontrada.`);
-    return refreshed;
+    return { ...existing, boleto_filename: boletoFilename, boleto_pdf_url: boletoPdfUrl };
   }
 
   public async markInvoiceAsPaid(invoiceId: string, paidAt?: string): Promise<Invoice> {
@@ -2915,9 +3117,12 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       );
     }
 
-    const refreshed = await this.findInvoiceById(invoiceId);
-    if (!refreshed) throw new NotFoundError(`Fatura '${invoiceId}' não encontrada.`);
-    return refreshed;
+    return {
+      ...existing,
+      status: 'pago',
+      paid_at: resolvedPaidAt,
+      orders: (existing.orders || []).map((o) => ({ ...o, payment_status: 'pago' })),
+    };
   }
 
   public async cancelInvoice(invoiceId: string): Promise<Invoice> {
@@ -2950,9 +3155,13 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       );
     }
 
-    const refreshed = await this.findInvoiceById(invoiceId);
-    if (!refreshed) throw new NotFoundError(`Fatura '${invoiceId}' não encontrada.`);
-    return refreshed;
+    return {
+      ...existing,
+      status: 'cancelado',
+      orders: [],
+      order_ids: [],
+      orders_count: 0,
+    };
   }
 
   // ===========================================================================
@@ -2984,23 +3193,32 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async listSignatures(activeOnly = false): Promise<Signature[]> {
+    const now = Date.now();
+    if (this.catalogCache.signatures && this.catalogCache.signatures.expiresAt > now) {
+      return this.getSortedSignatures(this.catalogCache.signatures.data, activeOnly);
+    }
+
     const sb = getSupabaseClient();
+    let allSigs: Signature[];
     if (sb) {
-      let query = sb
+      const { data, error } = await sb
         .from('signatures')
         .select('*')
         .order('display_order', { ascending: true })
         .order('created_at', { ascending: true });
-      if (activeOnly) {
-        query = query.eq('is_active', true);
-      }
-      const { data, error } = await query;
       if (error) {
         throw this.formatSignaturesDbError(error);
       }
-      return this.getSortedSignatures((data || []) as Signature[], activeOnly);
+      allSigs = this.getSortedSignatures((data || []) as Signature[], false);
+    } else {
+      allSigs = this.getSortedSignatures(this.state.signatures || [], false);
     }
-    return this.getSortedSignatures(this.state.signatures || [], activeOnly);
+
+    this.catalogCache.signatures = {
+      data: allSigs,
+      expiresAt: Date.now() + HybridVetLifeRepository.CATALOG_CACHE_TTL_MS,
+    };
+    return this.getSortedSignatures(allSigs, activeOnly);
   }
 
   public async findSignatureById(id: string): Promise<Signature | null> {
@@ -3022,6 +3240,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   public async createSignature(
     data: Omit<Signature, 'id' | 'created_at'>
   ): Promise<Signature> {
+    this.invalidateCatalogCache('signatures');
     const created: Signature = {
       id: randomUUID(),
       name: data.name.trim(),
@@ -3061,6 +3280,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     id: string,
     data: Partial<Omit<Signature, 'id' | 'created_at'>>
   ): Promise<Signature> {
+    this.invalidateCatalogCache('signatures');
     const sb = getSupabaseClient();
     if (sb) {
       const patch: Record<string, any> = {};
@@ -3098,6 +3318,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
   }
 
   public async deleteSignature(id: string): Promise<void> {
+    this.invalidateCatalogCache('signatures');
     const sb = getSupabaseClient();
     if (sb) {
       const { error } = await sb.from('signatures').delete().eq('id', id);
@@ -3274,7 +3495,9 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
       const { data, error } = await sb
         .from('quotes')
         .select('quote_number')
-        .ilike('quote_number', `${prefix}%`);
+        .ilike('quote_number', `${prefix}%`)
+        .order('quote_number', { ascending: false })
+        .limit(50);
       if (error) throw new Error(error.message);
       for (const row of data || []) {
         const numStr = String((row as any).quote_number || '');

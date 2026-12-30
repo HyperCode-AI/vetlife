@@ -1,5 +1,3 @@
-import { jsPDF } from 'jspdf';
-import html2canvas from 'html2canvas';
 import { Order, CollectionLabel, ReportTemplate } from '../types';
 import {
   buildReferenceSnapshotFromRefs,
@@ -461,6 +459,11 @@ export async function generateOrderPdfBlob(
           (footerTopCssPx === null || b.top < footerTopCssPx)
       )
       .sort((a, b) => a.top - b.top);
+
+    const [{ jsPDF }, { default: html2canvas }] = await Promise.all([
+      import('jspdf'),
+      import('html2canvas'),
+    ]);
 
     const canvas = await html2canvas(container, {
       scale: 2,

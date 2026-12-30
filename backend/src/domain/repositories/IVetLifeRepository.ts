@@ -109,6 +109,8 @@ export interface IOrderRepository {
     vet_id?: string;
     patient_id?: string;
     search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<Order[]>;
   findOrderById(id: string): Promise<Order | null>;
   findOrderByProtocolCode(protocolCode: string): Promise<Order | null>;

@@ -24,6 +24,73 @@ import { buildSignaturesHtml } from '../utils/signatureBlock';
 
 const API_BASE = (import.meta as any).env?.VITE_API_URL || '/api/v1';
 
+/**
+ * Resolves attachment / PDF URLs whether they are absolute HTTP(S) URLs (e.g. Vercel Blob),
+ * relative backend endpoints (`/api/v1/public/pdfs?path=anexos/...`), or legacy `data:...;base64,...` URLs.
+ */
+export function resolvePublicFileUrl(rawUrl?: string | null): string {
+  const url = String(rawUrl || '').trim();
+  if (!url) return '';
+  if (/^(?:https?:|data:|blob:)/i.test(url)) return url;
+  if (url.startsWith('/')) {
+    if (/^https?:\/\//i.test(API_BASE)) {
+      try {
+        const origin = new URL(API_BASE).origin;
+        return `${origin}${url}`;
+      } catch {
+        return url;
+      }
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return `${window.location.origin}${url}`;
+    }
+    return url;
+  }
+  return url;
+}
+
+const CATALOG_CACHE_TTL_MS = 60_000;
+type CatalogCacheKey = 'exams' | 'priceTables' | 'reportTemplates';
+const catalogCache: Partial<
+  Record<CatalogCacheKey, { data: any; expiresAt: number }>
+> = {};
+const catalogInFlight: Partial<Record<CatalogCacheKey, Promise<any>>> = {};
+
+export function invalidateCatalogCache(keys?: CatalogCacheKey[]): void {
+  const targets: CatalogCacheKey[] = keys || ['exams', 'priceTables', 'reportTemplates'];
+  for (const key of targets) {
+    delete catalogCache[key];
+    delete catalogInFlight[key];
+  }
+}
+
+async function cachedCatalogFetch<T>(
+  key: CatalogCacheKey,
+  fetcher: () => Promise<T>,
+  forceRefresh = false
+): Promise<T> {
+  const now = Date.now();
+  const entry = catalogCache[key];
+  if (!forceRefresh && entry && entry.expiresAt > now) {
+    return entry.data as T;
+  }
+  if (!forceRefresh && catalogInFlight[key]) {
+    return catalogInFlight[key] as Promise<T>;
+  }
+  const promise = fetcher()
+    .then((data) => {
+      catalogCache[key] = { data, expiresAt: Date.now() + CATALOG_CACHE_TTL_MS };
+      delete catalogInFlight[key];
+      return data;
+    })
+    .catch((err) => {
+      delete catalogInFlight[key];
+      throw err;
+    });
+  catalogInFlight[key] = promise;
+  return promise;
+}
+
 const STORAGE_KEYS = {
   TOKEN: 'vetlife_token',
   USER: 'vetlife_user',
@@ -3042,9 +3109,15 @@ export const api = {
   // ==========================================
   // 5. CATÁLOGO DE EXAMES E CAMPOS DINÂMICOS
   // ==========================================
-  async getExams(): Promise<Exam[]> {
-    const remote = await request<Exam[]>('/exams');
-    return Array.isArray(remote) ? remote.map(normalizeExam) : [];
+  async getExams(forceRefresh = false): Promise<Exam[]> {
+    return cachedCatalogFetch(
+      'exams',
+      async () => {
+        const remote = await request<Exam[]>('/exams');
+        return Array.isArray(remote) ? remote.map(normalizeExam) : [];
+      },
+      forceRefresh
+    );
   },
 
   async getExamsPaginated(params: {
@@ -3186,13 +3259,16 @@ export const api = {
             });
           })
       );
+      invalidateCatalogCache(['priceTables']);
     }
 
+    invalidateCatalogCache(['exams']);
     return normalizeExam(saved);
   },
 
   async deleteExam(examId: string): Promise<void> {
     await request(`/exams/${examId}`, { method: 'DELETE' });
+    invalidateCatalogCache(['exams']);
   },
 
   async saveExamFields(examId: string, fields: ExamInputField[]): Promise<ExamInputField[]> {
@@ -3200,19 +3276,26 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ fields }),
     });
+    invalidateCatalogCache(['exams']);
     return Array.isArray(res) ? res : res.fields || [];
   },
 
   // ==========================================
   // 6. TABELAS DE PREÇOS COM VIGÊNCIA (HU-03, RN-04)
   // ==========================================
-  async getPriceTables(): Promise<PriceTable[]> {
-    const remote = await request<PriceTable[]>('/price-tables');
-    if (!Array.isArray(remote)) return [];
-    return remote.map((pt) => ({
-      ...pt,
-      prices: pt.prices || pt.items || [],
-    }));
+  async getPriceTables(forceRefresh = false): Promise<PriceTable[]> {
+    return cachedCatalogFetch(
+      'priceTables',
+      async () => {
+        const remote = await request<PriceTable[]>('/price-tables');
+        if (!Array.isArray(remote)) return [];
+        return remote.map((pt) => ({
+          ...pt,
+          prices: pt.prices || pt.items || [],
+        }));
+      },
+      forceRefresh
+    );
   },
 
   async savePriceTable(
@@ -3245,6 +3328,7 @@ export const api = {
           body: JSON.stringify(payload),
         });
 
+    invalidateCatalogCache(['priceTables']);
     return {
       ...res,
       prices: res.prices || res.items || [],
@@ -3282,22 +3366,29 @@ export const api = {
     await request(`/exam-references/${id}`, { method: 'DELETE' });
   },
 
-  async getReportTemplates(): Promise<ReportTemplate[]> {
-    const remote = await request<ReportTemplate[]>('/report-templates');
-    return Array.isArray(remote) ? remote : [];
+  async getReportTemplates(forceRefresh = false): Promise<ReportTemplate[]> {
+    return cachedCatalogFetch(
+      'reportTemplates',
+      async () => {
+        const remote = await request<ReportTemplate[]>('/report-templates');
+        return Array.isArray(remote) ? remote : [];
+      },
+      forceRefresh
+    );
   },
 
   async saveReportTemplate(tpl: Partial<ReportTemplate>): Promise<ReportTemplate> {
-    if (tpl.id) {
-      return request<ReportTemplate>(`/report-templates/${tpl.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(tpl),
-      });
-    }
-    return request<ReportTemplate>('/report-templates', {
-      method: 'POST',
-      body: JSON.stringify(tpl),
-    });
+    const saved = tpl.id
+      ? await request<ReportTemplate>(`/report-templates/${tpl.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(tpl),
+        })
+      : await request<ReportTemplate>('/report-templates', {
+          method: 'POST',
+          body: JSON.stringify(tpl),
+        });
+    invalidateCatalogCache(['reportTemplates']);
+    return saved;
   },
 
   // ==========================================

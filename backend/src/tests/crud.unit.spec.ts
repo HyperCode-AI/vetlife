@@ -28,6 +28,8 @@ import {
   decodeImageDataUrlForPdf,
   encodePdfWinAnsiLiteral,
   extractPdfHeaderFooterFromTemplate,
+  getContentTypeForStoragePath,
+  uploadAttachmentToStorage,
 } from '../utils/pdfStorage';
 
 /**
@@ -2724,7 +2726,139 @@ async function runCrudUnitTests(): Promise<void> {
     console.log('✅ [25/25] Unit Test: Check Up 2 (001), Check Up Geral (002), Tireoidiano (028) e Cultura Aeróbios/Anaeróbios (140)');
   }
 
-  console.log('\n🎉 TODOS OS 25 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
+  // =========================================================================
+  // 26. ONDA 1 + ONDA 2: Cache TTL + Invalidação, Faturas diretas, Paginação em listOrders
+  //     e Offload de Anexos Base64 + Content-Type / Path Traversal Guard
+  // =========================================================================
+  {
+    // 26a. Cache TTL em listExams + invalidação automática em create/update/delete
+    const examsBeforeCache = await repo.listExams();
+    const examsCachedRef = await repo.listExams();
+    assert.strictEqual(
+      examsBeforeCache,
+      examsCachedRef,
+      'Segunda chamada imediata de listExams() deve retornar referência do cache TTL'
+    );
+    const createdCachedExam = await repo.createExam({
+      code: 'TST-CACHE-26',
+      name: 'Exame Teste Cache TTL',
+      section: 'Bioquímica',
+      delivery_days: 1,
+      tube_type: 'Tubo Amarelo',
+      label_qty: 1,
+      base_price: 55,
+      material: 'Soro',
+      reference_template_id: null,
+    });
+    const examsAfterCreate = await repo.listExams();
+    assert.notStrictEqual(
+      examsAfterCreate,
+      examsCachedRef,
+      'createExam() deve invalidar o cache TTL de listExams()'
+    );
+    assert.ok(
+      examsAfterCreate.some((e) => e.id === createdCachedExam.id),
+      'listExams() após createExam() deve incluir o novo exame'
+    );
+    await repo.updateExam(createdCachedExam.id, { name: 'Exame Teste Cache Atualizado' });
+    const examsAfterUpdate = await repo.listExams();
+    assert.strictEqual(
+      examsAfterUpdate.find((e) => e.id === createdCachedExam.id)?.name,
+      'Exame Teste Cache Atualizado',
+      'updateExam() deve invalidar cache TTL e refletir alteração'
+    );
+    await repo.deleteExam(createdCachedExam.id);
+    const examsAfterDelete = await repo.listExams();
+    assert.ok(
+      !examsAfterDelete.some((e) => e.id === createdCachedExam.id),
+      'deleteExam() deve invalidar cache TTL e remover o exame'
+    );
+
+    // 26b. Faturas (listInvoices, findInvoiceById, createInvoice, markInvoiceAsPaid, cancelInvoice)
+    const allOrders26 = await orderUC.listOrders();
+    const unbilledOrder26 = allOrders26.find(
+      (o) => !o.invoice_id || o.payment_status === 'nao_faturado'
+    );
+    assert.ok(unbilledOrder26, 'Deve existir ao menos 1 atendimento não faturado para teste de fatura');
+    const createdInv26 = await repo.createInvoice({
+      vet_id: unbilledOrder26!.vet_id,
+      order_ids: [unbilledOrder26!.id],
+      reference_month: '2026-12',
+      discount_percent: 10,
+      discount_reason: 'Convênio teste',
+    });
+    const fetchedInv26 = await repo.findInvoiceById(createdInv26.id);
+    assert.ok(fetchedInv26 && fetchedInv26.id === createdInv26.id, 'findInvoiceById deve localizar fatura criada');
+    assert.strictEqual(fetchedInv26!.orders_count, 1, 'Fatura deve ter 1 atendimento vinculado');
+    const invList26 = await repo.listInvoices({ vet_id: unbilledOrder26!.vet_id });
+    assert.ok(
+      invList26.some((i) => i.id === createdInv26.id),
+      'listInvoices deve listar a fatura recém-criada sem chamar listOrders()'
+    );
+    const paidInv26 = await repo.markInvoiceAsPaid(createdInv26.id);
+    assert.strictEqual(paidInv26.status, 'pago', 'markInvoiceAsPaid deve marcar fatura como paga');
+    const cancelledInv26 = await repo.cancelInvoice(createdInv26.id);
+    assert.strictEqual(cancelledInv26.status, 'cancelado', 'cancelInvoice deve cancelar fatura e desvincular pedidos');
+    assert.strictEqual(cancelledInv26.orders_count, 0, 'Fatura cancelada deve ter 0 pedidos vinculados');
+
+    // 26c. Paginação opcional em listOrders (limit + offset)
+    const page1 = await orderUC.listOrders({ limit: 2, offset: 0 });
+    const page2 = await orderUC.listOrders({ limit: 2, offset: 1 });
+    assert.ok(page1.length <= 2, 'listOrders com limit=2 deve retornar no máximo 2 pedidos');
+    if (allOrders26.length >= 2) {
+      assert.strictEqual(page1.length, 2, 'listOrders com limit=2 deve retornar exatamente 2 pedidos quando há >=2');
+      assert.strictEqual(
+        page2[0]?.id,
+        page1[1]?.id,
+        'listOrders com offset=1 deve deslocar corretamente a janela de resultados'
+      );
+    }
+
+    // 26d. Onda 2: uploadAttachmentToStorage (fallback seguro + passthrough HTTP) + Content-Type + Path Traversal
+    assert.strictEqual(getContentTypeForStoragePath('anexos/VET-2026-0001/a.pdf'), 'application/pdf');
+    assert.strictEqual(getContentTypeForStoragePath('anexos/VET-2026-0001/a.png'), 'image/png');
+    assert.strictEqual(getContentTypeForStoragePath('anexos/VET-2026-0001/a.jpg'), 'image/jpeg');
+    assert.strictEqual(getContentTypeForStoragePath('anexos/VET-2026-0001/a.jpeg'), 'image/jpeg');
+    assert.strictEqual(getContentTypeForStoragePath('anexos/VET-2026-0001/a.webp'), 'image/webp');
+
+    const httpAtt = await uploadAttachmentToStorage('VET-2026-0001', 'res-1', {
+      id: 'att-http',
+      name: 'laudo.pdf',
+      type: 'pdf',
+      url: 'https://blob.vercel-storage.com/anexos/laudo.pdf',
+    });
+    assert.strictEqual(
+      httpAtt.url,
+      'https://blob.vercel-storage.com/anexos/laudo.pdf',
+      'Anexo que já é URL HTTP não deve ser alterado por uploadAttachmentToStorage'
+    );
+
+    const tinyPdfDataUrl = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n%%EOF\n').toString('base64')}`;
+    const localAtt = await uploadAttachmentToStorage('VET-2026-0001', 'res-1', {
+      id: 'att-b64',
+      name: 'complementar.pdf',
+      type: 'pdf',
+      url: tinyPdfDataUrl,
+    });
+    assert.ok(
+      typeof localAtt.url === 'string' && localAtt.url.length > 0,
+      'uploadAttachmentToStorage deve retornar URL válida (Blob/Storage ou fallback seguro data URL)'
+    );
+
+    const traversalRes = await invokeApp(
+      'GET',
+      `/public/pdfs?path=${encodeURIComponent('anexos/../etc/passwd')}`
+    );
+    assert.strictEqual(
+      traversalRes.status,
+      400,
+      'Endpoint /api/v1/public/pdfs deve bloquear path traversal (..) com HTTP 400'
+    );
+
+    console.log('✅ [26/26] Unit Test: Onda 1 + Onda 2 (Cache TTL, Faturas diretas, Paginação listOrders, Offload Anexos & Guard)');
+  }
+
+  console.log('\n🎉 TODOS OS 26 GRUPOS DE TESTES UNITÁRIOS PASSARAM!');
 }
 
 runCrudUnitTests().catch((err) => {

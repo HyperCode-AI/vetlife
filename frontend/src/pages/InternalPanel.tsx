@@ -69,6 +69,7 @@ import {
   formatReferenceLinesHtml,
   parseTubeTypeToLabelTemplates,
   renderReportHtmlWithDynamicTags,
+  resolvePublicFileUrl,
   resolveReferenceForPatient,
   resolveReferencesForPatient,
   resolveSideBySideReference,
@@ -852,8 +853,11 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       new Map(
         (ord.results || [])
           .flatMap((r) => r.attachments || [])
-          .filter((att) => att?.url && /^https?:\/\//i.test(att.url))
-          .map((att) => [att.url, att])
+          .filter((att) => att?.url && /^(?:https?:\/\/|\/api\/)/i.test(att.url))
+          .map((att) => {
+            const resolvedUrl = resolvePublicFileUrl(att.url);
+            return [resolvedUrl, { ...att, url: resolvedUrl }] as const;
+          })
       ).values()
     );
 
@@ -1226,7 +1230,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         setSelectedResultId('');
       }
       setOrderToDelete(null);
-      await loadAllData();
+      await refreshOrders();
       showToast(`Atendimento ${target.protocol_code} excluído com sucesso.`);
     } catch (err: any) {
       showToast(err?.message || 'Não foi possível excluir o atendimento.');
@@ -1344,6 +1348,112 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     );
   };
 
+  const loadedSecondaryTabsRef = React.useRef<{
+    financial: boolean;
+    users: boolean;
+    collections: boolean;
+  }>({ financial: false, users: false, collections: false });
+
+  const refreshOrders = async (updatedOrder?: Order) => {
+    if (updatedOrder) {
+      setOrders((prev) => [
+        ...prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o)),
+        ...(prev.some((o) => o.id === updatedOrder.id) ? [] : [updatedOrder]),
+      ]);
+      hydratedDetailOrderIdsRef.current.add(updatedOrder.id);
+      const opRes = await api.getOperationalDashboard().catch(() => null);
+      if (opRes) setOpStats(opRes);
+      return;
+    }
+    const [ordRes, opRes] = await Promise.allSettled([
+      api.getOrders(),
+      api.getOperationalDashboard(),
+    ]);
+    if (ordRes.status === 'fulfilled') {
+      hydratedDetailOrderIdsRef.current.clear();
+      setOrders(ordRes.value);
+    } else {
+      console.error('[VetLife] Falha ao carregar lista de atendimentos:', ordRes.reason);
+    }
+    if (opRes.status === 'fulfilled') setOpStats(opRes.value);
+  };
+
+  const refreshPatients = async () => {
+    const patList = await api.getPatients().catch(() => null);
+    if (patList) setPatients(patList);
+  };
+
+  const refreshCatalog = async (opts: {
+    exams?: boolean;
+    priceTables?: boolean;
+    references?: boolean;
+    templates?: boolean;
+  }) => {
+    const isAdminUser = user?.role === 'admin';
+    const [exRes, ptRes, refRes, tplRes] = await Promise.allSettled([
+      opts.exams ? api.getExams(true) : Promise.resolve(null),
+      opts.priceTables && isAdminUser ? api.getPriceTables(true) : Promise.resolve(null),
+      opts.references ? api.getExamReferences() : Promise.resolve(null),
+      opts.templates ? api.getReportTemplates(true) : Promise.resolve(null),
+    ]);
+    if (exRes.status === 'fulfilled' && exRes.value) setExams(exRes.value);
+    if (ptRes.status === 'fulfilled' && ptRes.value) {
+      const ptList = ptRes.value;
+      setPriceTables(ptList);
+      if (ptList.length > 0) {
+        const initialActiveId = resolveFirstActivePriceTableId(ptList, orderDate || getTodayIsoDate());
+        setSelectedTableId((prev) => prev || initialActiveId);
+        setPatientOrderTableId((prev) => prev || initialActiveId);
+      }
+    }
+    if (refRes.status === 'fulfilled' && refRes.value) setReferences(refRes.value);
+    if (tplRes.status === 'fulfilled' && tplRes.value) {
+      const tplList = tplRes.value;
+      setTemplates(tplList);
+      if (tplList.length > 0) {
+        const defaultTpl = tplList.find((t) => t.is_default) || tplList[0];
+        if (!editingTemplate) {
+          setEditingTemplate(defaultTpl);
+        }
+        setSelectedTemplateId((prev) =>
+          tplList.some((t) => t.id === prev) ? prev : defaultTpl.id
+        );
+      }
+    }
+  };
+
+  const refreshFinancial = async () => {
+    if (user?.role !== 'admin') return;
+    const [invRes, finRes] = await Promise.allSettled([
+      api.getInvoices(),
+      api.getFinancialDashboard(),
+    ]);
+    if (invRes.status === 'fulfilled') setInvoices(invRes.value);
+    if (finRes.status === 'fulfilled') setFinStats(finRes.value);
+    loadedSecondaryTabsRef.current.financial = true;
+  };
+
+  const refreshCollections = async () => {
+    try {
+      const colList = await api.getCollectionRequests();
+      setCollectionRequests(colList);
+      loadedSecondaryTabsRef.current.collections = true;
+    } catch {
+      // ignore if unavailable
+    }
+  };
+
+  const refreshUsers = async () => {
+    if (user?.role !== 'admin') return;
+    try {
+      const uList = await api.getUsers();
+      setLabUsers(uList);
+      loadedSecondaryTabsRef.current.users = true;
+    } catch {
+      // ignore if restricted
+    }
+  };
+
   const loadAllData = async () => {
     const isAdminUser = user?.role === 'admin';
     const [
@@ -1355,7 +1465,6 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       patRes,
       ordRes,
       opRes,
-      finRes,
       sigRes,
     ] = await Promise.allSettled([
       api.getExams(),
@@ -1366,7 +1475,6 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       api.getPatients(),
       api.getOrders(),
       api.getOperationalDashboard(),
-      isAdminUser ? api.getFinancialDashboard() : Promise.resolve(null),
       signaturesApi.list(),
     ]);
 
@@ -1404,26 +1512,27 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       console.error('[VetLife] Falha ao carregar lista de atendimentos:', ordRes.reason);
     }
     if (opRes.status === 'fulfilled') setOpStats(opRes.value);
-    if (finRes.status === 'fulfilled') setFinStats(finRes.value);
-    if (user?.role === 'admin') {
-      try {
-        const uList = await api.getUsers();
-        setLabUsers(uList);
-      } catch {
-        // ignore if restricted
-      }
-      try {
-        const invList = await api.getInvoices();
-        setInvoices(invList);
-      } catch {
-        // ignore if restricted
-      }
+
+    // Parallel non-blocking prefetch of secondary slices only if already visited or needed by active tab
+    const secondaryTasks: Array<Promise<unknown>> = [];
+    if (activeTab === 'financial' || loadedSecondaryTabsRef.current.financial) {
+      secondaryTasks.push(refreshFinancial());
     }
-    try {
-      const colList = await api.getCollectionRequests();
-      setCollectionRequests(colList);
-    } catch {
-      // ignore if unavailable
+    if (
+      activeTab === 'settings' ||
+      settingsTab === 'users' ||
+      loadedSecondaryTabsRef.current.users
+    ) {
+      secondaryTasks.push(refreshUsers());
+    }
+    if (
+      (activeTab === 'routine' && routineSubTab === 'collections') ||
+      loadedSecondaryTabsRef.current.collections
+    ) {
+      secondaryTasks.push(refreshCollections());
+    }
+    if (secondaryTasks.length > 0) {
+      await Promise.allSettled(secondaryTasks);
     }
   };
 
@@ -1432,6 +1541,27 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       loadAllData();
     }
   }, [user]);
+
+  // Lazy-load secondary tab datasets on demand (eliminates 4 unnecessary requests on initial boot)
+  useEffect(() => {
+    if (!user) return;
+    if (activeTab === 'financial' && !loadedSecondaryTabsRef.current.financial) {
+      void refreshFinancial();
+    }
+    if (
+      activeTab === 'routine' &&
+      routineSubTab === 'collections' &&
+      !loadedSecondaryTabsRef.current.collections
+    ) {
+      void refreshCollections();
+    }
+    if (
+      (activeTab === 'settings' || settingsTab === 'users') &&
+      !loadedSecondaryTabsRef.current.users
+    ) {
+      void refreshUsers();
+    }
+  }, [user, activeTab, routineSubTab, settingsTab]);
 
   const resolveInitialRichHtml = (
     target: NonNullable<Order['results']>[number]
@@ -1658,7 +1788,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       );
     }
 
-    await loadAllData();
+    await Promise.allSettled([refreshPatients(), refreshOrders()]);
     handleClosePatientModal();
   };
 
@@ -1740,7 +1870,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         order_date: resolvedOrderDate,
         notes: trimmedNotes,
       });
-      await loadAllData();
+      await Promise.allSettled([refreshOrders(), refreshPatients()]);
       handleCloseOrderModal();
       setRoutineSubTab('list');
       showToast('Atendimento atualizado com sucesso!');
@@ -1795,7 +1925,11 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         `Atendimento ${created.protocol_code} registrado com sucesso! Etiquetas de coleta geradas.`
       );
     }
-    void loadAllData().catch(() => undefined);
+    void Promise.allSettled([
+      refreshOrders(),
+      refreshPatients(),
+      ...(convertingCollection?.id ? [refreshCollections()] : []),
+    ]);
   };
 
   const currentResultItem = currentOrder?.results?.find((r) => r.id === selectedResultId);
@@ -1888,13 +2022,21 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (!currentOrder || !currentResultItem) return;
     try {
       const normalizedRich = normalizeRichHtmlForSave(richReportHtml);
-      await api.saveExamResult(currentOrder.id, currentResultItem.id, {
+      const savedOrder = await api.saveExamResult(currentOrder.id, currentResultItem.id, {
         dynamic_content: sanitizeDynamicContent(dynamicValues),
         rich_report_html: normalizedRich,
         attachments,
         reference_snapshot: resolveFullReferenceSnapshotForCurrentResult(),
       });
-      await loadAllData();
+      if (savedOrder) {
+        await refreshOrders(savedOrder);
+        const updatedResult = (savedOrder.results || []).find(
+          (r) => r.id === currentResultItem.id
+        );
+        if (Array.isArray(updatedResult?.attachments)) {
+          setAttachments(updatedResult.attachments);
+        }
+      }
       showToast(`Parâmetros de ${currentResultItem.exam_code || currentExamMeta?.code || 'exame'} salvos com sucesso!`);
     } catch (err: any) {
       console.error('[VetLife] Falha ao salvar rascunho do exame:', err);
@@ -1932,7 +2074,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         currentId
       );
 
-      await loadAllData();
+      await refreshOrders(released);
 
       const releasedResults = released.results || [];
       const nextPending = releasedResults.find(
@@ -2126,7 +2268,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
         },
         mergedTablePrices
       );
-      await loadAllData();
+      await refreshCatalog({ exams: true, priceTables: true });
       handleCancelEditExam();
       showToast(
         `Exame ${newExamForm.code} atualizado (${finalTemplates.length} tipo(s) de tubo / ${totalLabelQty} etiqueta(s))!`
@@ -2159,7 +2301,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       },
       mergedTablePrices
     );
-    await loadAllData();
+    await refreshCatalog({ exams: true, priceTables: true });
     handleCancelEditExam();
     showToast(
       `Novo exame ${newExamForm.code} cadastrado (${finalTemplates.length} tipo(s) de tubo / ${totalLabelQty} etiqueta(s))!`
@@ -2190,7 +2332,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     };
     const nextFields = [...(targetExam.input_fields || []), newField];
     await api.saveExamFields(targetExam.id, nextFields);
-    await loadAllData();
+    await refreshCatalog({ exams: true });
     setNewFieldForm({
       field_name: '',
       field_label: '',
@@ -2208,7 +2350,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     if (!targetExam) return;
     const nextFields = (targetExam.input_fields || []).filter((f) => f.id !== fieldId);
     await api.saveExamFields(examId, nextFields);
-    await loadAllData();
+    await refreshCatalog({ exams: true });
     showToast('Campo removido do exame.');
   };
 
@@ -2290,7 +2432,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     }
 
     await api.saveExamFields(targetExam.id, [...existingFields, ...toAdd]);
-    await loadAllData();
+    await refreshCatalog({ exams: true });
     showToast(
       `${toAdd.length} campo(s) padrão de Hemograma importado(s) para [${targetExam.code}]!`
     );
@@ -2300,7 +2442,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     const target = priceTables.find((pt) => pt.id === editingPriceTableId);
     if (!target) return;
     await api.savePriceTable(target, adjustmentPercent);
-    await loadAllData();
+    await refreshCatalog({ priceTables: true });
     showToast(
       `Reajuste de ${adjustmentPercent > 0 ? `+${adjustmentPercent}%` : `${adjustmentPercent}%`} aplicado na tabela "${target.name}"!`
     );
@@ -2312,7 +2454,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       ...newPriceTableForm,
       is_active: true,
     });
-    await loadAllData();
+    await refreshCatalog({ priceTables: true });
     setEditingPriceTableId(created.id);
     setNewPriceTableForm({
       name: '',
@@ -2338,7 +2480,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
       reference_text_content: cleanedContent,
       exam_name: ex?.name || 'Exame',
     });
-    await loadAllData();
+    await refreshCatalog({ references: true });
     setEditingReferenceId(null);
     setNewRefForm({ ...newRefForm, reference_text_content: '' });
     setReferenceModalOpen(false);
@@ -2353,7 +2495,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
     e.preventDefault();
     if (!editingTemplate) return;
     await api.saveReportTemplate(editingTemplate);
-    await loadAllData();
+    await refreshCatalog({ templates: true });
     showToast(`Modelo de laudo "${editingTemplate.name}" salvo com sucesso!`);
   };
 
@@ -3374,7 +3516,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                               onClick={async () => {
                                 await api.deletePatient(p.id);
                                 if (editingPatientId === p.id) setEditingPatientId(null);
-                                await loadAllData();
+                                await refreshPatients();
                                 showToast(`Paciente "${p.name}" removido.`);
                               }}
                               className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-full inline-flex items-center"
@@ -5806,7 +5948,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                                   type="button"
                                   onClick={async () => {
                                     await api.deleteExam(ex.id);
-                                    await loadAllData();
+                                    await refreshCatalog({ exams: true });
                                     showToast(`Exame ${ex.code} removido.`);
                                   }}
                                   title="Excluir exame"
@@ -6967,7 +7109,7 @@ export const InternalPanel: React.FC<InternalPanelProps> = ({
                           title="Excluir referência"
                           onClick={async () => {
                             await api.deleteExamReference(r.id);
-                            await loadAllData();
+                            await refreshCatalog({ references: true });
                           }}
                           className="p-1.5 text-[#707070] hover:text-red-600 rounded-[999px] transition"
                         >

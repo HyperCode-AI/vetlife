@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Search,
   Stethoscope,
@@ -28,17 +28,29 @@ import {
   FileText,
   PenTool,
 } from 'lucide-react';
-import { LandingPage } from './pages/LandingPage';
-import { TutorPortal } from './pages/TutorPortal';
-import { VetPortal, VetPortalTab } from './pages/VetPortal';
-import {
-  InternalPanel,
+import type { VetPortalTab } from './pages/VetPortal';
+import type {
   InternalTab,
   RoutineSubTab,
   SettingsSubTab,
   FinancialSubTab,
 } from './pages/InternalPanel';
-import { LoginPage } from './pages/LoginPage';
+
+const LandingPage = lazy(() =>
+  import('./pages/LandingPage').then((m) => ({ default: m.LandingPage }))
+);
+const TutorPortal = lazy(() =>
+  import('./pages/TutorPortal').then((m) => ({ default: m.TutorPortal }))
+);
+const VetPortal = lazy(() =>
+  import('./pages/VetPortal').then((m) => ({ default: m.VetPortal }))
+);
+const InternalPanel = lazy(() =>
+  import('./pages/InternalPanel').then((m) => ({ default: m.InternalPanel }))
+);
+const LoginPage = lazy(() =>
+  import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }))
+);
 import { api } from './services/api';
 import {
   AppView,
@@ -1243,6 +1255,16 @@ export const App: React.FC = () => {
             </div>
           </div>
         )}
+        <Suspense
+          fallback={
+            <div className="min-h-[60vh] flex items-center justify-center">
+              <div className="flex items-center gap-3 px-5 py-3 rounded-2xl bg-white/90 border border-slate-200 shadow-sm text-[13px] font-medium text-[#5b6675]">
+                <span className="w-4 h-4 rounded-full border-2 border-[#118a8a] border-t-transparent animate-spin" />
+                Carregando módulo...
+              </div>
+            </div>
+          }
+        >
         {currentView === 'landing' && <LandingPage onNavigate={handleNavigate} />}
         {currentView === 'tutor' && <TutorPortal initialProtocol={selectedProtocol} />}
         {currentView === 'vet' &&
@@ -1349,6 +1371,7 @@ export const App: React.FC = () => {
               onBackToSite={() => handleNavigate('landing')}
             />
           ))}
+        </Suspense>
         </main>
       </div>
 

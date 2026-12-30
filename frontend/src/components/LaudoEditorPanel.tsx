@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
@@ -36,6 +36,7 @@ import {
   isHemogramaExam,
   parseBrNumber,
   renderReportHtmlWithDynamicTags,
+  resolvePublicFileUrl,
   resolveSideBySideReference,
 } from '../services/api';
 import { Signature } from '../services/signaturesApi';
@@ -535,12 +536,60 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
   const activeTemplate =
     templates.find((t) => t.id === selectedTemplateId) || templates[0];
 
+  const deferredDynamicValues = useDeferredValue(dynamicValues);
+  const deferredRichReportHtml = useDeferredValue(richReportHtml);
+
+  const visibleDynamicFields = useMemo(
+    () =>
+      dynamicFieldsToRender.filter(
+        (fld) =>
+          !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_name)) &&
+          !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_label || ''))
+      ),
+    [dynamicFieldsToRender]
+  );
+
+  // Memoize per-field reference hints outside the render loop so typing never re-runs regex matching for 25+ fields
+  const fieldRefHintMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!effectiveRefRaw && !currentResultItem?.matched_references?.length) {
+      return map;
+    }
+    const nonDescriptiveCount = visibleDynamicFields.filter(
+      (fld) => !isDescriptiveReferenceField(fld.field_name, fld.field_label || fld.field_name)
+    ).length;
+    const isMultiPanel = nonDescriptiveCount > 1;
+    for (const fld of visibleDynamicFields) {
+      const rawSideRef = resolveSideBySideReference(
+        fld.field_name,
+        fld.field_label || fld.field_name,
+        effectiveRefRaw,
+        currentResultItem?.matched_references,
+        isMultiPanel
+      );
+      if (
+        rawSideRef &&
+        rawSideRef !== '—' &&
+        !rawSideRef.includes('|') &&
+        rawSideRef.length <= 72
+      ) {
+        map.set(fld.field_name, rawSideRef);
+      }
+    }
+    return map;
+  }, [
+    effectiveRefRaw,
+    currentResultItem?.id,
+    currentResultItem?.matched_references,
+    visibleDynamicFields,
+  ]);
+
   const livePreviewHtml = useMemo(() => {
     if (!activeTemplate) return '';
     const hydrated = hydrateOrderForReport(currentOrder, {
       resultId: currentResultItem?.id,
-      dynamicValues,
-      richReportHtml,
+      dynamicValues: deferredDynamicValues,
+      richReportHtml: deferredRichReportHtml,
       attachments,
     });
     return renderReportHtmlWithDynamicTags(activeTemplate, hydrated, signatures);
@@ -548,8 +597,8 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
     activeTemplate,
     currentOrder,
     currentResultItem?.id,
-    dynamicValues,
-    richReportHtml,
+    deferredDynamicValues,
+    deferredRichReportHtml,
     attachments,
     signatures,
     hydrateOrderForReport,
@@ -780,15 +829,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
           </div>
 
           {dynamicFieldsToRender.length > 0 && (() => {
-            const visibleFields = dynamicFieldsToRender.filter(
-              (fld) =>
-                !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_name)) &&
-                !METADATA_FIELD_KEYS.has(normalizeKey(fld.field_label || ''))
-            );
-            const nonDescriptiveCount = visibleFields.filter(
-              (fld) => !isDescriptiveReferenceField(fld.field_name, fld.field_label || fld.field_name)
-            ).length;
-            const isMultiParameterPanel = nonDescriptiveCount > 1;
+            const visibleFields = visibleDynamicFields;
 
             const renderFieldCard = (fld: (typeof visibleFields)[number]) => {
               const val = dynamicValues[fld.field_name] ?? '';
@@ -796,23 +837,7 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
               const effectiveFieldType = isHemoObsField ? 'textarea' : fld.field_type;
               const isWideField =
                 effectiveFieldType === 'text' || effectiveFieldType === 'textarea';
-              const rawSideRef =
-                effectiveRefRaw || currentResultItem?.matched_references?.length
-                  ? resolveSideBySideReference(
-                      fld.field_name,
-                      fld.field_label || fld.field_name,
-                      effectiveRefRaw,
-                      currentResultItem?.matched_references,
-                      isMultiParameterPanel
-                    )
-                  : '';
-              const conciseRefHint =
-                rawSideRef &&
-                rawSideRef !== '—' &&
-                !rawSideRef.includes('|') &&
-                rawSideRef.length <= 72
-                  ? rawSideRef
-                  : '';
+              const conciseRefHint = fieldRefHintMap.get(fld.field_name) || '';
 
               return (
                 <div
@@ -1176,24 +1201,41 @@ export const LaudoEditorPanel: React.FC<LaudoEditorPanelProps> = ({
 
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2">
-              {attachments.map((att) => (
-                <span
-                  key={att.id}
-                  className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-[999px] bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
-                >
-                  <Paperclip className="w-3.5 h-3.5" />
-                  {att.name}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onAttachmentsChange(attachments.filter((item) => item.id !== att.id))
-                    }
-                    className="text-[#707070] hover:text-[#1d1d1f] font-bold cursor-pointer"
+              {attachments.map((att) => {
+                const resolvedHref = resolvePublicFileUrl(att.url);
+                const isDataUrl = resolvedHref.startsWith('data:');
+                return (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-[999px] bg-[#f5f5f7] text-[12px] text-[#1d1d1f]"
                   >
-                    ×
-                  </button>
-                </span>
-              ))}
+                    <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                    {resolvedHref ? (
+                      <a
+                        href={resolvedHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={isDataUrl ? att.name : undefined}
+                        className="hover:underline text-[#0066cc] truncate max-w-[220px]"
+                        title={`Abrir anexo: ${att.name}`}
+                      >
+                        {att.name}
+                      </a>
+                    ) : (
+                      <span className="truncate max-w-[220px]">{att.name}</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAttachmentsChange(attachments.filter((item) => item.id !== att.id))
+                      }
+                      className="text-[#707070] hover:text-[#1d1d1f] font-bold cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>

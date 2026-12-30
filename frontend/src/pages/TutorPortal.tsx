@@ -14,6 +14,7 @@ import {
   api,
   formatAgeLabel,
   formatReferenceLinesHtml,
+  resolvePublicFileUrl,
   resolveSideBySideReference,
   sanitizeReportHtmlFragment,
 } from '../services/api';
@@ -484,19 +485,23 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({ initialProtocol }) => 
                               <span className="text-[11px] font-semibold text-[#1d1d1f]">
                                 Anexos ({res.attachments.length}):
                               </span>
-                              {res.attachments.map((att) => (
-                                <a
-                                  key={att.id}
-                                  href={att.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white text-[11px] text-[#0066cc] hover:opacity-80 transition"
-                                >
-                                  <Paperclip className="w-3 h-3" />
-                                  {att.name}
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
-                              ))}
+                              {res.attachments.map((att) => {
+                                const resolvedHref = resolvePublicFileUrl(att.url);
+                                return (
+                                  <a
+                                    key={att.id}
+                                    href={resolvedHref}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    download={resolvedHref.startsWith('data:') ? att.name : undefined}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white text-[11px] text-[#0066cc] hover:opacity-80 transition"
+                                  >
+                                    <Paperclip className="w-3 h-3" />
+                                    {att.name}
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                );
+                              })}
                             </div>
                           )}
                         </div>

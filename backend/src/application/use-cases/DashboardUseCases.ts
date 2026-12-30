@@ -115,14 +115,15 @@ export class DashboardUseCases {
       );
     }
 
-    // Revenue by Exam
+    // Revenue by Exam (O(1) exam lookup)
+    const examByIdMap = new Map(exams.map((e) => [e.id, e]));
     const byExamMap: Record<
       string,
       { exam_code: string; exam_name: string; section: string; quantity: number; revenue: number }
     > = {};
     for (const order of orders) {
       for (const res of order.results || []) {
-        const exam = res.exam || exams.find((e) => e.id === res.exam_id);
+        const exam = res.exam || examByIdMap.get(res.exam_id);
         const key = res.exam_id;
         if (!byExamMap[key]) {
           byExamMap[key] = {
