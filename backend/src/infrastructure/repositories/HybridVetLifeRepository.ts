@@ -108,7 +108,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     if (sb) {
       const { data, error } = await sb
         .from('users')
-        .select('id, name, email, role, is_active, created_at')
+        .select('id, name, email, role, created_at')
         .order('created_at', { ascending: true });
       if (error) throw new Error(error.message);
       return (data || []) as unknown as User[];
@@ -1655,7 +1655,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
     if (sb) {
       const { data, error } = await sb
         .from('vets')
-        .select('id, name, crmv, email, phone, clinic_name, address, created_at')
+        .select('id, name, crmv, email, phone, clinic_name, created_at')
         .order('created_at', { ascending: false });
       if (!error && data) return data as Vet[];
     }
@@ -1972,7 +1972,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
         fetchChunked<Patient>('patients', '*', 'id', patientIds),
         fetchChunked<Vet>(
           'vets',
-          'id, name, crmv, email, phone, clinic_name, address, created_at',
+          'id, name, crmv, email, phone, clinic_name, created_at',
           'id',
           vetIds
         ),
@@ -2909,7 +2909,7 @@ export class HybridVetLifeRepository implements IVetLifeRepository {
           .is('deleted_at', null),
         sb
           .from('vets')
-          .select('id, name, crmv, email, phone, clinic_name, address, created_at')
+          .select('id, name, crmv, email, phone, clinic_name, created_at')
           .eq('id', inv.vet_id)
           .maybeSingle(),
       ]);
